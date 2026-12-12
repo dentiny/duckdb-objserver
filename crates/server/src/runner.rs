@@ -18,7 +18,6 @@ const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub struct ObjServer {
     session: DuckdbSession,
     duckdb_version: DuckdbVersion,
-    enable_observefs: bool,
     db_alias: String,
     quack_info: QuackServeInfo,
 }
@@ -89,7 +88,6 @@ impl ObjServer {
         Ok(Self {
             session,
             duckdb_version,
-            enable_observefs: cfg.enable_observefs,
             db_alias: cfg.mount.attach_alias.clone(),
             quack_info,
         })
@@ -128,11 +126,7 @@ impl ObjServer {
     pub fn collect_metrics(&mut self) -> Value {
         let objfs_cache_stats = self.query_stats("SELECT * FROM duckdb_objfs_cache_stats();");
         let objfs_io_stats = self.query_stats("SELECT * FROM duckdb_objfs_io_stats();");
-        let observefs_profile = if self.enable_observefs {
-            self.query_stats("SELECT * FROM observefs_get_profile();")
-        } else {
-            Value::Null
-        };
+        let observefs_profile = self.query_stats("SELECT * FROM observefs_get_profile();");
 
         json!({
             "duckdb_version": self.duckdb_version.as_str(),
