@@ -1,5 +1,7 @@
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, ValueEnum};
@@ -171,6 +173,10 @@ pub struct ObjectStorageArgs {
     /// SlateDB persistent SST cache size in bytes.
     #[arg(long)]
     pub objfs_persistent_cache_bytes: Option<u64>,
+
+    /// Periodic `CHECKPOINT` interval in seconds (`0` disables periodic checkpoints).
+    #[arg(long, default_value_t = 0)]
+    pub objfs_checkpoint_interval_secs: u64,
 }
 
 /// S3 backend and `CREATE SECRET (TYPE S3, ...)` settings.
@@ -358,6 +364,10 @@ pub struct ObservabilityArgs {
     /// Load `observefs` extension for filesystem I/O observability.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub enable_observefs: bool,
+
+    /// Optional admin HTTP listen address serving `/healthz` and `/metrics` (e.g. "0.0.0.0:9495").
+    #[arg(long)]
+    pub admin_listen_addr: Option<SocketAddr>,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +433,8 @@ pub struct ServerConfig {
     pub session: DuckdbSessionConfig,
     pub install_extensions: bool,
     pub enable_observefs: bool,
+    pub admin_listen_addr: Option<SocketAddr>,
+    pub checkpoint_interval: Option<Duration>,
     pub s3_secret: Option<S3SecretConfig>,
     pub cache_httpfs: Option<CachePolicy>,
     pub mount: ObjectStorageMount,
@@ -467,11 +479,21 @@ impl ServerConfig {
             .with_cache(objfs_cache);
         mount.setup_sql(false)?;
 
+        let checkpoint_interval = if cli.object_storage.objfs_checkpoint_interval_secs > 0 {
+            Some(Duration::from_secs(
+                cli.object_storage.objfs_checkpoint_interval_secs,
+            ))
+        } else {
+            None
+        };
+
         Ok(Self {
             log_level: cli.observability.log_level.into(),
             session,
             install_extensions,
             enable_observefs: cli.observability.enable_observefs,
+            admin_listen_addr: cli.observability.admin_listen_addr,
+            checkpoint_interval,
             s3_secret,
             cache_httpfs,
             mount,

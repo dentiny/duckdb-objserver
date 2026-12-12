@@ -58,6 +58,8 @@ spec:
             - "objdb"
             - "--objfs-persistent-cache-path"
             - "/var/cache/duckdb-objfs"
+            - "--objfs-checkpoint-interval-secs"
+            - "300"
             - "--s3-bucket"
             - "REPLACE_WITH_BUCKET"
             - "--s3-root"
@@ -66,20 +68,27 @@ spec:
             - "us-east-1"
             - "--s3-auth"
             - "credential-chain"
+            - "--admin-listen-addr"
+            - "0.0.0.0:9495"
             - "--log-level"
             - "info"
           ports:
             - name: quack
               containerPort: 9494
               protocol: TCP
+            - name: admin
+              containerPort: 9495
+              protocol: TCP
           readinessProbe:
-            tcpSocket:
-              port: quack
+            httpGet:
+              path: /healthz
+              port: admin
             initialDelaySeconds: 3
             periodSeconds: 5
           livenessProbe:
-            tcpSocket:
-              port: quack
+            httpGet:
+              path: /healthz
+              port: admin
             initialDelaySeconds: 10
             periodSeconds: 10
           resources:

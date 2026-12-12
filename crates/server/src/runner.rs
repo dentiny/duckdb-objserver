@@ -1,11 +1,15 @@
 use std::process::ExitStatus;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use comm_util::{query_duckdb_version, DuckdbVersion};
 use duckdb_cli_wrapper::DuckdbSession;
 use duckdb_util::QuackServeInfo;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
 
+use crate::admin;
 use crate::config::ServerConfig;
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -14,6 +18,7 @@ const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub struct ObjServer {
     session: DuckdbSession,
     duckdb_version: DuckdbVersion,
+    enable_observefs: bool,
     db_alias: String,
     quack_info: QuackServeInfo,
 }
@@ -84,6 +89,7 @@ impl ObjServer {
         Ok(Self {
             session,
             duckdb_version,
+            enable_observefs: cfg.enable_observefs,
             db_alias: cfg.mount.attach_alias.clone(),
             quack_info,
         })
@@ -104,6 +110,50 @@ impl ObjServer {
         self.session
             .try_wait()
             .context("failed to poll duckdb process status")
+    }
+
+    /// Run a lightweight `SELECT 1;` health check against the DuckDB session.
+    pub fn health_check(&mut self) -> Result<Value> {
+        self.session
+            .execute("SELECT 1;")
+            .context("duckdb health check failed")?;
+        Ok(json!({
+            "status": "ok",
+            "duckdb_version": self.duckdb_version.as_str(),
+            "quack_listen_uri": self.quack_info.listen_uri,
+        }))
+    }
+
+    /// Collect best-effort `duckdb_object_storage` and `observefs` metrics as JSON.
+    pub fn collect_metrics(&mut self) -> Value {
+        let objfs_cache_stats = self.query_stats("SELECT * FROM duckdb_objfs_cache_stats();");
+        let objfs_io_stats = self.query_stats("SELECT * FROM duckdb_objfs_io_stats();");
+        let observefs_profile = if self.enable_observefs {
+            self.query_stats("SELECT * FROM observefs_get_profile();")
+        } else {
+            Value::Null
+        };
+
+        json!({
+            "duckdb_version": self.duckdb_version.as_str(),
+            "objfs_cache_stats": objfs_cache_stats,
+            "objfs_io_stats": objfs_io_stats,
+            "observefs_profile": observefs_profile,
+        })
+    }
+
+    /// Run `CHECKPOINT` on the attached object-storage database.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.session
+            .checkpoint(&self.db_alias)
+            .with_context(|| format!("failed to checkpoint `{}`", self.db_alias))
+    }
+
+    fn query_stats(&mut self, sql: &str) -> Value {
+        match self.session.query_json(sql) {
+            Ok(rows) => Value::Array(rows),
+            Err(err) => json!({ "error": err.to_string() }),
+        }
     }
 
     /// Gracefully stop `quack_serve`, checkpoint and detach the object-storage database,
@@ -147,17 +197,39 @@ impl ObjServer {
     }
 }
 
-/// Start `duckdb-objserver`, run until `SIGINT`/`SIGTERM` or unexpected child exit,
-/// and perform a graceful shutdown.
+/// Start `duckdb-objserver`, optional admin HTTP server, and optional periodic `CHECKPOINT`,
+/// run until `SIGINT`/`SIGTERM` or unexpected child exit, and perform a graceful shutdown.
 pub async fn run(cfg: ServerConfig) -> Result<()> {
-    let mut server = tokio::task::spawn_blocking(move || ObjServer::start(&cfg))
+    let admin_addr = cfg.admin_listen_addr;
+    let checkpoint_interval = cfg.checkpoint_interval;
+
+    let server = tokio::task::spawn_blocking(move || ObjServer::start(&cfg))
         .await
         .context("server startup task panicked")??;
+    let shared = Arc::new(Mutex::new(Some(server)));
+
+    let admin_handle = if let Some(addr) = admin_addr {
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("failed to bind admin HTTP listener on {addr}"))?;
+        tracing::info!(%addr, "admin HTTP server listening (/healthz, /metrics)");
+        Some(tokio::spawn(admin::serve(listener, Arc::clone(&shared))))
+    } else {
+        None
+    };
 
     let mut poll = tokio::time::interval(PROCESS_POLL_INTERVAL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Skip the immediate first tick.
     poll.tick().await;
+
+    let mut checkpoint_timer = checkpoint_interval.map(|d| {
+        let mut t = tokio::time::interval(d);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        t
+    });
+    if let Some(timer) = checkpoint_timer.as_mut() {
+        timer.tick().await;
+    }
 
     let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
@@ -168,19 +240,66 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
                 break sig?;
             }
             _ = poll.tick() => {
-                if let Some(status) = server.try_wait()? {
+                let exited = {
+                    let mut guard = shared.lock().expect("server mutex poisoned");
+                    match guard.as_mut() {
+                        Some(srv) => srv.try_wait()?,
+                        None => None,
+                    }
+                };
+                if let Some(status) = exited {
+                    if let Some(handle) = admin_handle {
+                        handle.abort();
+                    }
                     bail!("duckdb process exited unexpectedly with status {status}");
+                }
+            }
+            _ = next_checkpoint_tick(checkpoint_timer.as_mut()) => {
+                let shared_for_cp = Arc::clone(&shared);
+                let cp_res = tokio::task::spawn_blocking(move || {
+                    let mut guard = shared_for_cp.lock().expect("server mutex poisoned");
+                    match guard.as_mut() {
+                        Some(srv) => srv.checkpoint(),
+                        None => Ok(()),
+                    }
+                })
+                .await
+                .context("periodic checkpoint task panicked")?;
+                if let Err(err) = cp_res {
+                    tracing::warn!(error = %err, "periodic checkpoint failed");
+                } else {
+                    tracing::info!("periodic checkpoint completed");
                 }
             }
         }
     };
 
     tracing::info!(signal = signal_name, "received shutdown signal");
-    tokio::task::spawn_blocking(move || server.shutdown())
-        .await
-        .context("server shutdown task panicked")??;
+    if let Some(handle) = admin_handle {
+        handle.abort();
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let server = shared.lock().expect("server mutex poisoned").take();
+        if let Some(srv) = server {
+            srv.shutdown()
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .context("server shutdown task panicked")??;
 
     Ok(())
+}
+
+async fn next_checkpoint_tick(timer: Option<&mut tokio::time::Interval>) {
+    match timer {
+        Some(t) => {
+            t.tick().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 #[cfg(unix)]
