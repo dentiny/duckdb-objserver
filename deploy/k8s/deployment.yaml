@@ -1,0 +1,109 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: duckdb-objserver
+  labels:
+    app.kubernetes.io/name: duckdb-objserver
+spec:
+  # Single-writer SlateDB constraint: must stay at 1 replica with Recreate strategy
+  # so the old pod checkpoints, detaches, and releases its manifest fence before a new pod starts.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: duckdb-objserver
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: duckdb-objserver
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: duckdb-objserver
+          image: ghcr.io/dentiny/duckdb-objserver:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          args:
+            - "--duckdb-bin"
+            - "/usr/local/bin/duckdb"
+            - "--extension-dir"
+            - "/opt/duckdb/extensions"
+            - "--temp-dir"
+            - "/tmp/duckdb"
+            - "--memory-limit"
+            - "3GB"
+            - "--quack-listen-uri"
+            - "quack:0.0.0.0:9494"
+            - "--quack-allow-other-hostname"
+            - "true"
+            - "--quack-disable-ssl"
+            - "true"
+            - "--quack-token-file"
+            - "/var/run/secrets/duckdb-objserver/quack_token"
+            - "--objfs-backend"
+            - "s3"
+            - "--objfs-db-name"
+            - "main.db"
+            - "--objfs-db-alias"
+            - "objdb"
+            - "--objfs-persistent-cache-path"
+            - "/var/cache/duckdb-objfs"
+            - "--s3-bucket"
+            - "REPLACE_WITH_BUCKET"
+            - "--s3-root"
+            - "duckdb_objfs"
+            - "--s3-region"
+            - "us-east-1"
+            - "--s3-auth"
+            - "credential-chain"
+            - "--log-level"
+            - "info"
+          ports:
+            - name: quack
+              containerPort: 9494
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: quack
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: quack
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          volumeMounts:
+            - name: secrets
+              mountPath: /var/run/secrets/duckdb-objserver
+              readOnly: true
+            - name: duckdb-tmp
+              mountPath: /tmp/duckdb
+            - name: objfs-cache
+              mountPath: /var/cache/duckdb-objfs
+      volumes:
+        - name: secrets
+          secret:
+            secretName: duckdb-objserver-secrets
+        - name: duckdb-tmp
+          emptyDir:
+            sizeLimit: 10Gi
+        - name: objfs-cache
+          emptyDir:
+            sizeLimit: 10Gi
