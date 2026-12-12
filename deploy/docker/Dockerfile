@@ -38,10 +38,10 @@ ENV DUCKDB_EXTENSION_DIR=/opt/duckdb/extensions
 RUN mkdir -p "${DUCKDB_EXTENSION_DIR}" /tmp/duckdb \
     && /usr/local/bin/duckdb -no-agent -batch \
         -c "SET extension_directory = '${DUCKDB_EXTENSION_DIR}';" \
-        -c "INSTALL cache_httpfs FROM community;" \
-        -c "INSTALL duck_schema FROM community;" \
-        -c "INSTALL duckdb_object_storage FROM community;" \
-        -c "INSTALL quack;" \
+        -c "FORCE INSTALL cache_httpfs FROM community;" \
+        -c "FORCE INSTALL duck_schema FROM community;" \
+        -c "FORCE INSTALL duckdb_object_storage FROM community;" \
+        -c "FORCE INSTALL quack;" \
     && useradd --uid 10001 --create-home --shell /usr/sbin/nologin duckdb \
     && chown -R 10001:10001 /opt/duckdb /tmp/duckdb
 

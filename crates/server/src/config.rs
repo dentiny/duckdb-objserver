@@ -62,7 +62,7 @@ pub struct DuckdbArgs {
     #[arg(long)]
     pub threads: Option<usize>,
 
-    /// Run `INSTALL` before `LOAD` for extensions (default is `LOAD` only for pre-baked images).
+    /// Run `FORCE INSTALL` before `LOAD` for extensions (default is `LOAD` only for pre-baked images).
     #[arg(long, default_value_t = false)]
     pub install_extensions: bool,
 }
@@ -498,7 +498,7 @@ impl ServerConfig {
     /// Ordered list of extensions to load on server startup.
     pub fn extension_specs(&self) -> Vec<ExtensionSpec> {
         let mode = if self.install_extensions {
-            ExtensionInstallMode::Install
+            ExtensionInstallMode::ForceInstall
         } else {
             ExtensionInstallMode::LoadOnly
         };

@@ -132,7 +132,7 @@ pub struct DuckdbArgs {
     #[arg(long)]
     pub extension_dir: Option<PathBuf>,
 
-    /// Run `INSTALL` before `LOAD` for the `quack` extension (default is `LOAD` only).
+    /// Run `FORCE INSTALL` before `LOAD` for the `quack` extension (default is `LOAD` only).
     #[arg(long, default_value_t = false)]
     pub install_extensions: bool,
 }
@@ -292,7 +292,7 @@ impl ClientConfig {
     /// Extension spec for loading `quack` on the client side.
     pub fn quack_extension_spec(&self) -> ExtensionSpec {
         let mode = if self.install_extensions {
-            ExtensionInstallMode::Install
+            ExtensionInstallMode::ForceInstall
         } else {
             ExtensionInstallMode::LoadOnly
         };
