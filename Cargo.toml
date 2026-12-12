@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/duckdb-cli-wrapper",
+    "crates/server",
 ]
 
 [workspace.package]
@@ -10,8 +11,15 @@ license = "MIT"
 version = "0.1.0"
 
 [workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+duckdb-cli-wrapper = { path = "crates/duckdb-cli-wrapper" }
 duckdb-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
