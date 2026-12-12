@@ -112,25 +112,24 @@ impl DuckdbSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().map_err(|source| Error::Spawn {
-            bin: config.duckdb_bin.clone(),
-            source,
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|source| Error::spawn(&config.duckdb_bin, source))?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
-            Error::Io(std::io::Error::new(
+            Error::from(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "failed to open duckdb stdin pipe",
             ))
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
-            Error::Io(std::io::Error::new(
+            Error::from(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "failed to open duckdb stdout pipe",
             ))
         })?;
         let stderr = child.stderr.take().ok_or_else(|| {
-            Error::Io(std::io::Error::new(
+            Error::from(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "failed to open duckdb stderr pipe",
             ))
@@ -148,9 +147,9 @@ impl DuckdbSession {
         session.run_dot_command(".mode json")?;
 
         if let Some(ext_dir) = &config.extension_directory {
-            let s = ext_dir.to_str().ok_or_else(|| {
-                Error::InvalidConfig("extension_directory must be valid UTF-8".into())
-            })?;
+            let s = ext_dir
+                .to_str()
+                .ok_or_else(|| Error::invalid_config("extension_directory must be valid UTF-8"))?;
             validate_no_control_chars(s, "extension_directory")?;
             session.execute(&format!("SET extension_directory = {};", sql_literal(s)))?;
         }
@@ -158,7 +157,7 @@ impl DuckdbSession {
         if let Some(tmp_dir) = &config.temp_directory {
             let s = tmp_dir
                 .to_str()
-                .ok_or_else(|| Error::InvalidConfig("temp_directory must be valid UTF-8".into()))?;
+                .ok_or_else(|| Error::invalid_config("temp_directory must be valid UTF-8"))?;
             validate_no_control_chars(s, "temp_directory")?;
             session.execute(&format!("SET temp_directory = {};", sql_literal(s)))?;
         }
@@ -170,7 +169,7 @@ impl DuckdbSession {
 
         if let Some(threads) = config.threads {
             if threads == 0 {
-                return Err(Error::InvalidConfig("threads must be >= 1".into()));
+                return Err(Error::invalid_config("threads must be >= 1"));
             }
             session.execute(&format!("SET threads = {threads};"))?;
         }
@@ -191,11 +190,7 @@ impl DuckdbSession {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        serde_json::from_str::<Vec<serde_json::Value>>(trimmed).map_err(|source| Error::Json {
-            sql: sql.to_string(),
-            stdout: raw,
-            source,
-        })
+        serde_json::from_str::<Vec<serde_json::Value>>(trimmed).map_err(Error::json)
     }
 
     /// Execute a SQL statement and return the raw stdout payload (in `.mode json`).
@@ -204,7 +199,7 @@ impl DuckdbSession {
         if normalized.is_empty() {
             return Ok(String::new());
         }
-        self.run_framed(&normalized, sql)
+        self.run_framed(&normalized)
     }
 
     /// Install (if configured) and load a DuckDB extension.
@@ -216,14 +211,9 @@ impl DuckdbSession {
     /// Register any [`DuckDbSecret`] (e.g. `S3SecretConfig` or a user-defined secret).
     pub fn configure_secret(&mut self, secret: &impl DuckDbSecret) -> Result<()> {
         let sql = secret.to_sql()?;
-        // Avoid echoing raw secret SQL in Error::Sql to prevent credential leaks.
-        self.execute(&sql).map_err(|err| match err {
-            Error::Sql { message, .. } => Error::Sql {
-                sql: "<redacted secret SQL>".to_string(),
-                message,
-            },
-            other => other,
-        })
+        // Omit raw secret SQL from errors so credentials cannot leak into logs.
+        self.execute(&sql)
+            .map_err(|_| Error::sql("failed to create duckdb secret"))
     }
 
     /// Configure `cache_httpfs` according to `policy`.
@@ -284,13 +274,9 @@ impl DuckdbSession {
     /// Start a `quack` server inside this DuckDB session.
     pub fn serve_quack(&mut self, cfg: &QuackServeConfig) -> Result<QuackServeInfo> {
         let stmt = cfg.serve_sql()?;
-        let rows = self.query_json(&stmt).map_err(|err| match err {
-            Error::Sql { message, .. } => Error::Sql {
-                sql: "<redacted quack_serve SQL>".to_string(),
-                message,
-            },
-            other => other,
-        })?;
+        let rows = self
+            .query_json(&stmt)
+            .map_err(|_| Error::sql("failed to start quack server"))?;
         let first = rows.first();
         let listen_uri = first
             .and_then(|v| v.get("listen_uri"))
@@ -316,13 +302,8 @@ impl DuckdbSession {
     /// Attach (and optionally `CONNECT`) to a remote `quack` server.
     pub fn attach_quack(&mut self, cfg: &QuackAttachConfig) -> Result<()> {
         let sql = cfg.attach_sql()?;
-        self.execute(&sql).map_err(|err| match err {
-            Error::Sql { message, .. } => Error::Sql {
-                sql: "<redacted quack attach SQL>".to_string(),
-                message,
-            },
-            other => other,
-        })
+        self.execute(&sql)
+            .map_err(|_| Error::sql("failed to attach quack remote"))
     }
 
     /// Return the OS process ID of the underlying `duckdb` child process.
@@ -346,12 +327,12 @@ impl DuckdbSession {
     }
 
     fn run_dot_command(&mut self, dot_cmd: &str) -> Result<()> {
-        self.run_framed(dot_cmd, dot_cmd).map(|_| ())
+        self.run_framed(dot_cmd).map(|_| ())
     }
 
-    fn run_framed(&mut self, payload: &str, display_sql: &str) -> Result<String> {
+    fn run_framed(&mut self, payload: &str) -> Result<String> {
         if self.closed {
-            return Err(Error::Closed);
+            return Err(Error::closed());
         }
 
         let seq = SENTINEL_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -360,7 +341,7 @@ impl DuckdbSession {
         let err_sentinel = format!("__DUCKDB_CLI_ERR_{pid}_{seq}__");
 
         {
-            let stdin = self.stdin.as_mut().ok_or(Error::Closed)?;
+            let stdin = self.stdin.as_mut().ok_or_else(Error::closed)?;
             writeln!(stdin, "{payload}")?;
             writeln!(stdin, ".output stderr")?;
             writeln!(stdin, ".print {err_sentinel}")?;
@@ -384,18 +365,12 @@ impl DuckdbSession {
         if out_eof || err_eof {
             self.closed = true;
             let status = self.child.wait().ok().and_then(|s| s.code());
-            return Err(Error::ProcessExited {
-                status,
-                stderr: err_buf.trim().to_string(),
-            });
+            return Err(Error::process_exited(status, err_buf.trim()));
         }
 
         let err_trimmed = err_buf.trim();
         if !err_trimmed.is_empty() {
-            return Err(Error::Sql {
-                sql: display_sql.to_string(),
-                message: err_trimmed.to_string(),
-            });
+            return Err(Error::sql(err_trimmed));
         }
 
         Ok(out_buf)

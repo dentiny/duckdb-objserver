@@ -33,10 +33,11 @@ fn basic_ddl_dml_json_and_error_recovery() {
         .query_json("SELECT * FROM does_not_exist")
         .unwrap_err();
     match err {
-        Error::Sql { message, .. } => {
+        Error::Sql(inner) => {
             assert!(
-                message.contains("does_not_exist"),
-                "unexpected sql error: {message}"
+                inner.message.contains("does_not_exist"),
+                "unexpected sql error: {}",
+                inner.message
             );
         }
         other => panic!("expected Error::Sql, got {other:?}"),
