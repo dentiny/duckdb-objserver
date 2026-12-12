@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use comm_util::{ensure_version_compatible, query_duckdb_version, DuckdbVersion};
 use duckdb_cli_wrapper::DuckdbSession;
 use duckdb_util::QuackAttachConfig;
 
@@ -8,13 +9,19 @@ use crate::config::ClientConfig;
 pub struct QuackClient {
     session: DuckdbSession,
     quack: QuackAttachConfig,
+    client_version: DuckdbVersion,
+    server_version: Option<DuckdbVersion>,
 }
 
 impl QuackClient {
-    /// Spawn a local DuckDB CLI session, load `quack`, and attach to the remote server.
+    /// Spawn a local DuckDB CLI session, load `quack`, attach to the remote server,
+    /// and verify DuckDB version compatibility when routed via `CONNECT`.
     pub fn connect(cfg: &ClientConfig) -> Result<Self> {
         let mut session =
             DuckdbSession::spawn(&cfg.session).context("failed to spawn duckdb client session")?;
+
+        let client_version =
+            query_duckdb_version(&mut session).context("failed to detect client duckdb version")?;
 
         let quack_ext = cfg.quack_extension_spec();
         session
@@ -25,16 +32,39 @@ impl QuackClient {
             .attach_quack(&cfg.quack)
             .with_context(|| format!("failed to connect to {}", cfg.quack.endpoint_uri))?;
 
+        let server_version = if cfg.quack.connect {
+            let remote = query_duckdb_version(&mut session)
+                .context("failed to detect server duckdb version")?;
+            ensure_version_compatible(&client_version, &remote)?;
+            Some(remote)
+        } else {
+            None
+        };
+
         tracing::info!(
             endpoint = %cfg.quack.endpoint_uri,
             alias = %cfg.quack.alias,
+            client_version = %client_version,
+            server_version = ?server_version.as_ref().map(DuckdbVersion::as_str),
             "connected to duckdb-objserver"
         );
 
         Ok(Self {
             session,
             quack: cfg.quack.clone(),
+            client_version,
+            server_version,
         })
+    }
+
+    /// Return the local client DuckDB version.
+    pub fn client_version(&self) -> &DuckdbVersion {
+        &self.client_version
+    }
+
+    /// Return the remote server DuckDB version (populated when `connect = true`).
+    pub fn server_version(&self) -> Option<&DuckdbVersion> {
+        self.server_version.as_ref()
     }
 
     /// Execute one or more SQL statements and discard any returned rows.

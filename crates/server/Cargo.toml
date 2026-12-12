@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+comm-util = { workspace = true }
 duckdb-cli-wrapper = { workspace = true }
 duckdb-util = { workspace = true }
 tokio = { workspace = true }

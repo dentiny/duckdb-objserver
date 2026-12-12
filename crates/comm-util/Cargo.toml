@@ -1,0 +1,10 @@
+[package]
+name = "comm-util"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared client-server communication utilities for duckdb-objserver."
+
+[dependencies]
+duckdb-cli-wrapper = { workspace = true }
+thiserror = { workspace = true }
