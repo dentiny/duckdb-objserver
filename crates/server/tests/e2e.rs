@@ -1,0 +1,161 @@
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::thread;
+
+use duckdb_cli_wrapper::DuckdbSessionConfig;
+use duckdb_objclient::{ClientConfig, QuackClient, SchemaEvolveRequest, SchemaRollbackRequest};
+use duckdb_objserver::config::ServerConfig;
+use duckdb_objserver::runner::ObjServer;
+use duckdb_util::{ObjectFsBackend, ObjectStorageMount, QuackAttachConfig, QuackServeConfig};
+use tempfile::TempDir;
+use tracing::Level;
+
+fn pick_free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local_addr").port()
+}
+
+fn build_server_config(port: u16, root: PathBuf, token: &str) -> ServerConfig {
+    let mount = ObjectStorageMount::new("e2e.db", ObjectFsBackend::Local { root })
+        .with_attach_alias("objdb");
+    let quack = QuackServeConfig::new(format!("quack:127.0.0.1:{port}"), token)
+        .allow_other_hostname(false)
+        .disable_ssl(true);
+
+    ServerConfig {
+        log_level: Level::INFO,
+        session: DuckdbSessionConfig::default(),
+        install_extensions: false,
+        admin_listen_addr: None,
+        checkpoint_interval: None,
+        s3_secret: None,
+        cache_httpfs: None,
+        mount,
+        quack,
+    }
+}
+
+fn build_client_config(port: u16, token: &str) -> ClientConfig {
+    let quack = QuackAttachConfig::new(format!("quack:127.0.0.1:{port}"), token)
+        .disable_ssl(true)
+        .connect(true);
+    ClientConfig {
+        log_level: Level::WARN,
+        session: DuckdbSessionConfig::default(),
+        install_extensions: false,
+        quack,
+    }
+}
+
+#[test]
+fn server_client_e2e_concurrency_schema_and_restart_persistence() {
+    let tmp = TempDir::new().expect("create tempdir");
+    let objfs_root = tmp.path().join("objfs");
+    let token = "e2e-secret-token";
+    let port = pick_free_port();
+
+    let server_cfg = build_server_config(port, objfs_root.clone(), token);
+    let mut server = ObjServer::start(&server_cfg).expect("start ObjServer");
+
+    // 1. Health check and metrics collection on the running server.
+    let health = server.health_check().expect("health_check");
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["duckdb_version"], server.duckdb_version().as_str());
+
+    let metrics = server.collect_metrics();
+    assert!(metrics.get("objfs_cache_stats").is_some());
+    assert!(metrics.get("objfs_io_stats").is_some());
+    assert!(metrics.get("observefs_profile").is_some());
+
+    // 2. Wrong token must fail to connect.
+    let bad_client_cfg = build_client_config(port, "wrong-token");
+    assert!(
+        QuackClient::connect(&bad_client_cfg).is_err(),
+        "expected wrong token to be rejected"
+    );
+
+    // 3. Valid client connects, verifies DuckDB version match, and runs duck_schema evolve/rollback.
+    let client_cfg = build_client_config(port, token);
+    let mut client = QuackClient::connect(&client_cfg).expect("connect QuackClient");
+    assert_eq!(client.server_version(), Some(client.client_version()));
+
+    let v1 = SchemaEvolveRequest {
+        target_table: "schema_demo".to_owned(),
+        schema_name: None,
+        roll_forward_sql: "CREATE TABLE schema_demo (id INTEGER);".to_owned(),
+        rollback_sql: "DROP TABLE schema_demo;".to_owned(),
+        description: Some("create schema_demo".to_owned()),
+    };
+    let rows = client.schema_evolve(&v1).expect("schema_evolve v1");
+    assert_eq!(rows[0]["new_version"], 1);
+
+    let v2 = SchemaEvolveRequest {
+        target_table: "schema_demo".to_owned(),
+        schema_name: None,
+        roll_forward_sql: "ALTER TABLE schema_demo ADD COLUMN note VARCHAR;".to_owned(),
+        rollback_sql: "ALTER TABLE schema_demo DROP COLUMN note;".to_owned(),
+        description: Some("add note column".to_owned()),
+    };
+    let rows = client.schema_evolve(&v2).expect("schema_evolve v2");
+    assert_eq!(rows[0]["new_version"], 2);
+
+    let rb = SchemaRollbackRequest {
+        target_table: "schema_demo".to_owned(),
+        schema_name: None,
+        steps: Some(1),
+    };
+    let rows = client.schema_rollback(&rb).expect("schema_rollback");
+    assert_eq!(rows[0]["to_version"], 1);
+
+    // 4. Create a persisted table in `objdb` (`duckdb_objfs://`) and write from 4 concurrent clients.
+    client
+        .execute("CREATE TABLE objdb.main.items (id INTEGER, worker INTEGER);")
+        .expect("create objdb.main.items");
+    client.close().expect("close initial client");
+
+    const WORKERS: usize = 4;
+    const ROWS_PER_WORKER: usize = 5;
+    let handles: Vec<_> = (0..WORKERS)
+        .map(|worker_id| {
+            let cfg = build_client_config(port, token);
+            thread::spawn(move || {
+                let mut c = QuackClient::connect(&cfg).expect("worker connect");
+                for i in 0..ROWS_PER_WORKER {
+                    let id = worker_id * 100 + i;
+                    c.execute(&format!(
+                        "INSERT INTO objdb.main.items VALUES ({id}, {worker_id});"
+                    ))
+                    .expect("worker insert");
+                }
+                let res = c
+                    .query_json("SELECT COUNT(*) AS cnt FROM objdb.main.items;")
+                    .expect("worker count");
+                assert!(res[0]["cnt"].as_i64().unwrap_or(0) >= ROWS_PER_WORKER as i64);
+                c.close().expect("worker close");
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+
+    // 5. Graceful shutdown (stop_quack -> checkpoint -> detach -> shutdown).
+    server.shutdown().expect("graceful server shutdown");
+
+    // 6. Restart a fresh server on the same object-storage root and verify data persisted.
+    let port2 = pick_free_port();
+    let server_cfg2 = build_server_config(port2, objfs_root, token);
+    let server2 = ObjServer::start(&server_cfg2).expect("restart ObjServer");
+
+    let client_cfg2 = build_client_config(port2, token);
+    let mut client2 = QuackClient::connect(&client_cfg2).expect("connect after restart");
+    let rows = client2
+        .query_json("SELECT COUNT(*) AS cnt FROM objdb.main.items;")
+        .expect("query persisted rows");
+    assert_eq!(
+        rows[0]["cnt"].as_i64(),
+        Some((WORKERS * ROWS_PER_WORKER) as i64)
+    );
+    client2.close().expect("close client2");
+    server2.shutdown().expect("shutdown server2");
+}
