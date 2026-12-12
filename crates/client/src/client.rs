@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
-use comm_util::{ensure_version_compatible, query_duckdb_version, DuckdbVersion};
-use duckdb_cli_wrapper::DuckdbSession;
+use duckdb_cli_wrapper::{
+    ensure_version_compatible, query_duckdb_version, DuckdbSession, DuckdbVersion,
+};
 use duckdb_util::QuackAttachConfig;
 
 use crate::config::ClientConfig;

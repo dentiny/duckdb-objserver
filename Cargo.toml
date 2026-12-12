@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/comm-util",
     "crates/duckdb-cli-wrapper",
     "crates/server",
     "crates/client",
@@ -11,17 +10,19 @@ members = [
 edition = "2021"
 license = "MIT"
 version = "0.1.0"
+repository = "https://github.com/dentiny/duckdb-objserver"
+homepage = "https://github.com/dentiny/duckdb-objserver"
+readme = "README.md"
 
 [workspace.dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-comm-util = { path = "crates/comm-util" }
-duckdb-cli-wrapper = { path = "crates/duckdb-cli-wrapper" }
+duckdb-cli-wrapper = { version = "0.1.0", path = "crates/duckdb-cli-wrapper" }
+duckdb-objclient = { version = "0.1.0", path = "crates/client" }
 duckdb-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }

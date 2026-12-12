@@ -15,8 +15,7 @@ A single-pod Kubernetes DuckDB server backed by S3-compatible object storage ([`
 
 | Crate | Package | Purpose |
 | --- | --- | --- |
-| `crates/duckdb-cli-wrapper` | `duckdb-cli-wrapper` | Managed long-lived `duckdb -no-agent -batch` subprocess wrapper with synchronized stdout/stderr sentinel framing. |
-| `crates/comm-util` | `comm-util` | Shared client/server communication utilities (DuckDB version detection & compatibility check). |
+| `crates/duckdb-cli-wrapper` | `duckdb-cli-wrapper` | Managed long-lived `duckdb -no-agent -batch` subprocess wrapper with synchronized stdout/stderr sentinel framing and version compatibility helpers. |
 | `crates/server` | `duckdb-objserver` | Server CLI, lifecycle runner, admin `/healthz` & `/metrics` HTTP server, periodic `CHECKPOINT`, and E2E tests. |
 | `crates/client` | `duckdb-objclient` | Client library (`QuackClient`) and CLI for remote SQL execution, connectivity checks, and `duck_schema` migrations. |
 

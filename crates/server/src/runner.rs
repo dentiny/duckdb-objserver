@@ -3,8 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use comm_util::{query_duckdb_version, DuckdbVersion};
-use duckdb_cli_wrapper::DuckdbSession;
+use duckdb_cli_wrapper::{query_duckdb_version, DuckdbSession, DuckdbVersion};
 use duckdb_util::QuackServeInfo;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
