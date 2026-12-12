@@ -2,18 +2,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use duckdb_cli_wrapper::DuckdbSessionConfig;
 use duckdb_util::{ExtensionInstallMode, ExtensionSpec, QuackAttachConfig};
 use tracing::Level;
 
+use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
+
 /// CLI arguments for `duckdb-objclient`.
 ///
 /// Connects to a `duckdb-objserver` instance over the DuckDB `quack` protocol
-/// and executes SQL or a connectivity check.
+/// and executes SQL, connectivity checks, or `duck_schema` migrations.
 #[derive(Parser, Debug, Clone)]
 #[command(name = "duckdb-objclient", version, about)]
 pub struct CliArgs {
+    #[command(subcommand)]
+    pub command: Option<ClientCommand>,
+
     #[command(flatten)]
     pub duckdb: DuckdbArgs,
 
@@ -25,6 +30,94 @@ pub struct CliArgs {
 
     #[command(flatten)]
     pub observability: ObservabilityArgs,
+}
+
+/// Optional subcommands for `duckdb-objclient`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum ClientCommand {
+    /// Apply a versioned schema evolution via `duck_schema_evolve`.
+    SchemaEvolve(SchemaEvolveArgs),
+    /// Roll back one or more schema versions via `duck_schema_rollback`.
+    SchemaRollback(SchemaRollbackArgs),
+}
+
+/// Arguments for `duckdb-objclient schema-evolve`.
+#[derive(Args, Debug, Clone)]
+pub struct SchemaEvolveArgs {
+    /// Target table name to evolve.
+    #[arg(long)]
+    pub table: String,
+
+    /// Optional target schema name (defaults to DuckDB's `main`).
+    #[arg(long)]
+    pub schema: Option<String>,
+
+    /// Inline roll-forward DDL SQL.
+    #[arg(long, conflicts_with = "roll_forward_file")]
+    pub roll_forward_sql: Option<String>,
+
+    /// Local file containing roll-forward DDL SQL.
+    #[arg(long, conflicts_with = "roll_forward_sql")]
+    pub roll_forward_file: Option<PathBuf>,
+
+    /// Inline rollback DDL SQL.
+    #[arg(long, conflicts_with = "rollback_file")]
+    pub rollback_sql: Option<String>,
+
+    /// Local file containing rollback DDL SQL.
+    #[arg(long, conflicts_with = "rollback_sql")]
+    pub rollback_file: Option<PathBuf>,
+
+    /// Optional human-readable migration description.
+    #[arg(long)]
+    pub description: Option<String>,
+}
+
+impl SchemaEvolveArgs {
+    /// Resolve inline/file SQL into a [`SchemaEvolveRequest`].
+    pub fn into_request(self) -> Result<SchemaEvolveRequest> {
+        let roll_forward_sql = resolve_sql_input(
+            "roll_forward",
+            self.roll_forward_sql,
+            self.roll_forward_file.as_deref(),
+        )?;
+        let rollback_sql =
+            resolve_sql_input("rollback", self.rollback_sql, self.rollback_file.as_deref())?;
+        Ok(SchemaEvolveRequest {
+            target_table: self.table,
+            schema_name: self.schema,
+            roll_forward_sql,
+            rollback_sql,
+            description: self.description,
+        })
+    }
+}
+
+/// Arguments for `duckdb-objclient schema-rollback`.
+#[derive(Args, Debug, Clone)]
+pub struct SchemaRollbackArgs {
+    /// Target table name to roll back.
+    #[arg(long)]
+    pub table: String,
+
+    /// Optional target schema name (defaults to DuckDB's `main`).
+    #[arg(long)]
+    pub schema: Option<String>,
+
+    /// Number of migration steps to roll back (omit to roll back 1 step).
+    #[arg(long)]
+    pub steps: Option<u64>,
+}
+
+impl SchemaRollbackArgs {
+    /// Convert into a [`SchemaRollbackRequest`].
+    pub fn into_request(self) -> SchemaRollbackRequest {
+        SchemaRollbackRequest {
+            target_table: self.table,
+            schema_name: self.schema,
+            steps: self.steps,
+        }
+    }
 }
 
 /// DuckDB CLI process settings.
@@ -205,6 +298,25 @@ impl ClientConfig {
         };
         ExtensionSpec::core("quack").install_mode(mode)
     }
+}
+
+fn resolve_sql_input(
+    label: &str,
+    inline: Option<String>,
+    file_path: Option<&Path>,
+) -> Result<String> {
+    if let Some(sql) = inline {
+        return Ok(sql);
+    }
+    if let Some(path) = file_path {
+        return fs::read_to_string(path)
+            .with_context(|| format!("failed to read {label} SQL file {}", path.display()));
+    }
+    bail!(
+        "either --{}-sql or --{}-file is required",
+        label.replace('_', "-"),
+        label.replace('_', "-")
+    )
 }
 
 fn resolve_secret_value(

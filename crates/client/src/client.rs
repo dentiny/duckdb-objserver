@@ -4,6 +4,7 @@ use duckdb_cli_wrapper::DuckdbSession;
 use duckdb_util::QuackAttachConfig;
 
 use crate::config::ClientConfig;
+use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
 
 /// A managed client connection to a `duckdb-objserver` instance over the `quack` protocol.
 pub struct QuackClient {
@@ -89,6 +90,23 @@ impl QuackClient {
     /// Run a lightweight connectivity check (`SELECT 1 AS ok`).
     pub fn ping(&mut self) -> Result<()> {
         self.execute("SELECT 1 AS ok")
+    }
+
+    /// Apply a versioned schema evolution using the `duck_schema` extension.
+    pub fn schema_evolve(&mut self, req: &SchemaEvolveRequest) -> Result<Vec<serde_json::Value>> {
+        let sql = req.to_sql()?;
+        self.query_json(&sql)
+            .context("failed to execute duck_schema_evolve")
+    }
+
+    /// Roll back one or more schema versions using the `duck_schema` extension.
+    pub fn schema_rollback(
+        &mut self,
+        req: &SchemaRollbackRequest,
+    ) -> Result<Vec<serde_json::Value>> {
+        let sql = req.to_sql()?;
+        self.query_json(&sql)
+            .context("failed to execute duck_schema_rollback")
     }
 
     /// Return the remote Quack attach configuration.
