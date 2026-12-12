@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, ValueEnum};
@@ -20,9 +19,6 @@ pub struct CliArgs {
 
     #[command(flatten)]
     pub quack: QuackClientArgs,
-
-    #[command(flatten)]
-    pub retry: RetryArgs,
 
     #[command(flatten)]
     pub query: QueryArgs,
@@ -118,19 +114,6 @@ impl QuackClientArgs {
     }
 }
 
-/// Connection retry and backoff settings.
-#[derive(Args, Debug, Clone)]
-#[command(next_help_heading = "Retry")]
-pub struct RetryArgs {
-    /// Number of retry attempts after an initial connection failure.
-    #[arg(long, default_value_t = 3)]
-    pub connect_retries: u32,
-
-    /// Initial exponential backoff delay in milliseconds between retries.
-    #[arg(long, default_value_t = 250)]
-    pub connect_backoff_ms: u64,
-}
-
 /// Query execution options.
 #[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "Query")]
@@ -196,8 +179,6 @@ pub struct ClientConfig {
     pub session: DuckdbSessionConfig,
     pub install_extensions: bool,
     pub quack: QuackAttachConfig,
-    pub connect_retries: u32,
-    pub connect_backoff: Duration,
 }
 
 impl ClientConfig {
@@ -212,8 +193,6 @@ impl ClientConfig {
             session,
             install_extensions,
             quack,
-            connect_retries: cli.retry.connect_retries,
-            connect_backoff: Duration::from_millis(cli.retry.connect_backoff_ms),
         })
     }
 

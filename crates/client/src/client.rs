@@ -1,13 +1,8 @@
-use std::thread;
-use std::time::Duration;
-
 use anyhow::{Context, Result};
 use duckdb_cli_wrapper::DuckdbSession;
 use duckdb_util::QuackAttachConfig;
 
 use crate::config::ClientConfig;
-
-const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// A managed client connection to a `duckdb-objserver` instance over the `quack` protocol.
 pub struct QuackClient {
@@ -16,8 +11,7 @@ pub struct QuackClient {
 }
 
 impl QuackClient {
-    /// Spawn a local DuckDB CLI session, load `quack`, and attach to the remote server
-    /// with exponential backoff retries.
+    /// Spawn a local DuckDB CLI session, load `quack`, and attach to the remote server.
     pub fn connect(cfg: &ClientConfig) -> Result<Self> {
         let mut session =
             DuckdbSession::spawn(&cfg.session).context("failed to spawn duckdb client session")?;
@@ -27,47 +21,20 @@ impl QuackClient {
             .load_extension(&quack_ext)
             .context("failed to load `quack` extension")?;
 
-        let total_attempts = cfg.connect_retries.saturating_add(1);
-        let mut last_err = None;
-        for attempt in 0..total_attempts {
-            match session.attach_quack(&cfg.quack) {
-                Ok(()) => {
-                    tracing::info!(
-                        endpoint = %cfg.quack.endpoint_uri,
-                        alias = %cfg.quack.alias,
-                        attempt = attempt + 1,
-                        "connected to duckdb-objserver"
-                    );
-                    return Ok(Self {
-                        session,
-                        quack: cfg.quack.clone(),
-                    });
-                }
-                Err(err) => {
-                    let next_attempt = attempt + 1;
-                    if next_attempt < total_attempts {
-                        let multiplier = 1u32.checked_shl(attempt.min(10)).unwrap_or(u32::MAX);
-                        let delay = cfg
-                            .connect_backoff
-                            .saturating_mul(multiplier)
-                            .min(MAX_BACKOFF);
-                        tracing::warn!(
-                            endpoint = %cfg.quack.endpoint_uri,
-                            attempt = next_attempt,
-                            total_attempts,
-                            delay_ms = delay.as_millis(),
-                            error = %err,
-                            "quack attach failed; retrying"
-                        );
-                        thread::sleep(delay);
-                    }
-                    last_err = Some(err);
-                }
-            }
-        }
+        session
+            .attach_quack(&cfg.quack)
+            .with_context(|| format!("failed to connect to {}", cfg.quack.endpoint_uri))?;
 
-        Err(last_err.expect("total_attempts is always >= 1"))
-            .with_context(|| format!("failed to connect to {}", cfg.quack.endpoint_uri))
+        tracing::info!(
+            endpoint = %cfg.quack.endpoint_uri,
+            alias = %cfg.quack.alias,
+            "connected to duckdb-objserver"
+        );
+
+        Ok(Self {
+            session,
+            quack: cfg.quack.clone(),
+        })
     }
 
     /// Execute one or more SQL statements and discard any returned rows.
