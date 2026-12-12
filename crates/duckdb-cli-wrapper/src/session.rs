@@ -311,6 +311,18 @@ impl DuckdbSession {
         self.child.id()
     }
 
+    /// Non-blocking check for whether the underlying `duckdb` child process has exited.
+    pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        if self.closed {
+            return Ok(None);
+        }
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.closed = true;
+        }
+        Ok(status)
+    }
+
     /// Gracefully exit the `duckdb` CLI session and wait for the subprocess to terminate.
     pub fn shutdown(mut self) -> Result<()> {
         if self.closed {
