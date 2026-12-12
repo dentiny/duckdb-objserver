@@ -2,6 +2,7 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use comm_util::{query_duckdb_version, DuckdbVersion};
 use duckdb_cli_wrapper::DuckdbSession;
 use duckdb_util::QuackServeInfo;
 
@@ -12,6 +13,7 @@ const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// A running `duckdb-objserver` instance backed by a managed `duckdb` CLI session.
 pub struct ObjServer {
     session: DuckdbSession,
+    duckdb_version: DuckdbVersion,
     db_alias: String,
     quack_info: QuackServeInfo,
 }
@@ -25,7 +27,13 @@ impl ObjServer {
         );
         let mut session =
             DuckdbSession::spawn(&cfg.session).context("failed to spawn duckdb session")?;
-        tracing::info!(pid = session.pid(), "duckdb session started");
+        let duckdb_version =
+            query_duckdb_version(&mut session).context("failed to detect server duckdb version")?;
+        tracing::info!(
+            pid = session.pid(),
+            duckdb_version = %duckdb_version,
+            "duckdb session started"
+        );
 
         for spec in cfg.extension_specs() {
             tracing::info!(extension = %spec.name, "loading duckdb extension");
@@ -75,9 +83,15 @@ impl ObjServer {
 
         Ok(Self {
             session,
+            duckdb_version,
             db_alias: cfg.mount.attach_alias.clone(),
             quack_info,
         })
+    }
+
+    /// Return the server's detected DuckDB version.
+    pub fn duckdb_version(&self) -> &DuckdbVersion {
+        &self.duckdb_version
     }
 
     /// Return the active Quack server listen info.
