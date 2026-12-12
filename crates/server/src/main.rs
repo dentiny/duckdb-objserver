@@ -1,5 +1,6 @@
 use clap::Parser;
 use duckdb_objserver::config::{CliArgs, ServerConfig};
+use duckdb_objserver::runner;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -10,10 +11,5 @@ async fn main() -> anyhow::Result<()> {
         .with_max_level(cfg.log_level)
         .init();
 
-    tracing::info!(
-        listen_uri = %cfg.quack.listen_uri,
-        mount = %cfg.mount,
-        "parsed duckdb-objserver configuration"
-    );
-    Ok(())
+    runner::run(cfg).await
 }
