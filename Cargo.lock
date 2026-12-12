@@ -18,11 +18,18 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "duckdb-cli-wrapper"
 version = "0.1.0"
 dependencies = [
+ "duckdb-util",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
 ]
+
+[[package]]
+name = "duckdb-util"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38d260cdf7f26207f5fcdf65f835d510da8504d8cf8f28cd9cb1dbc65a9d6a28"
 
 [[package]]
 name = "errno"
