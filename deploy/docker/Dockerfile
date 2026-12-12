@@ -41,7 +41,6 @@ RUN mkdir -p "${DUCKDB_EXTENSION_DIR}" /tmp/duckdb \
         -c "INSTALL cache_httpfs FROM community;" \
         -c "INSTALL duck_schema FROM community;" \
         -c "INSTALL duckdb_object_storage FROM community;" \
-        -c "INSTALL observefs FROM community;" \
         -c "INSTALL quack;" \
     && useradd --uid 10001 --create-home --shell /usr/sbin/nologin duckdb \
     && chown -R 10001:10001 /opt/duckdb /tmp/duckdb

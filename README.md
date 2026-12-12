@@ -8,7 +8,7 @@ A single-pod Kubernetes DuckDB server backed by S3-compatible object storage ([`
 - **Object-storage persistence**: Mounts a native DuckDB database on `duckdb_objfs://` (S3, local directory, or memory) with optional SlateDB Foyer caches and optional `cache_httpfs` caching policy.
 - **Pure CLI configuration**: All server and client options are passed directly as subsystem-grouped CLI flags (`DuckDB`, `Quack`, `Object Storage`, `S3 Backend`, `Cache HTTPFS`, `Observability`). Secrets can be read from mounted files via `--*-file` flags.
 - **Safe K8s lifecycle**: `replicas: 1` with `strategy.type: Recreate` and graceful `SIGINT`/`SIGTERM` shutdown (`quack_stop` → `CHECKPOINT` → `DETACH` → `.exit`) so SlateDB flushes and releases its manifest fence before a replacement pod starts.
-- **Observability**: Always loads `observefs` and optionally exposes an admin HTTP listener (`--admin-listen-addr`) serving `/healthz` and `/metrics` (`duckdb_objfs_cache_stats()`, `duckdb_objfs_io_stats()`, `observefs_get_profile()`).
+- **Observability**: Optionally exposes an admin HTTP listener (`--admin-listen-addr`) serving `/healthz` and `/metrics` (`duckdb_objfs_cache_stats()`, `duckdb_objfs_io_stats()`).
 - **Versioned schema management**: Pre-loads [`duck_schema`](https://github.com/dentiny/duckdb_schema_management) on the server with `schema-evolve` and `schema-rollback` subcommands in `duckdb-objclient`.
 
 ## Workspace Layout
@@ -22,7 +22,7 @@ A single-pod Kubernetes DuckDB server backed by S3-compatible object storage ([`
 
 ## Local Quickstart
 
-Prerequisites: Rust toolchain and `duckdb` CLI `v2.0.1` with extensions installed (`cache_httpfs`, `duck_schema`, `duckdb_object_storage`, `observefs`, `quack`).
+Prerequisites: Rust toolchain and `duckdb` CLI `v2.0.1` with extensions installed (`cache_httpfs`, `duck_schema`, `duckdb_object_storage`, `quack`).
 
 ### 1. Start the server (local backend)
 
