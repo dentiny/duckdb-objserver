@@ -2,25 +2,44 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, ValueEnum};
 use duckdb_cli_wrapper::DuckdbSessionConfig;
 use duckdb_util::{
-    ExtensionInstallMode, ExtensionSpec, ObjectFsBackend, ObjectStorageMount, ObjfsCacheConfig,
-    QuackServeConfig, S3Credentials, S3SecretConfig, S3UrlStyle,
+    CachePolicy, ExtensionInstallMode, ExtensionSpec, ObjectFsBackend, ObjectStorageMount,
+    ObjfsCacheConfig, QuackServeConfig, S3Credentials, S3SecretConfig, S3UrlStyle,
 };
 use tracing::Level;
 
 /// CLI arguments for `duckdb-objserver`.
 ///
-/// All configuration is passed directly as CLI arguments. Secret values can be
-/// provided inline or read from mounted files via `--*-file` flags.
+/// All configuration is passed directly as CLI arguments, grouped by subsystem.
+/// Secret values can be provided inline or read from mounted files via `--*-file` flags.
 #[derive(Parser, Debug, Clone)]
 #[command(name = "duckdb-objserver", version, about)]
 pub struct CliArgs {
-    /// Logging verbosity level.
-    #[arg(long, value_enum, default_value_t = LogLevel::Info)]
-    pub log_level: LogLevel,
+    #[command(flatten)]
+    pub duckdb: DuckdbArgs,
 
+    #[command(flatten)]
+    pub quack: QuackArgs,
+
+    #[command(flatten)]
+    pub object_storage: ObjectStorageArgs,
+
+    #[command(flatten)]
+    pub s3: S3Args,
+
+    #[command(flatten)]
+    pub cache_httpfs: CacheHttpfsArgs,
+
+    #[command(flatten)]
+    pub observability: ObservabilityArgs,
+}
+
+/// DuckDB CLI process and runtime settings.
+#[derive(Args, Debug, Clone)]
+#[command(next_help_heading = "DuckDB")]
+pub struct DuckdbArgs {
     /// Path to the installed `duckdb` CLI binary.
     #[arg(long, default_value = "duckdb")]
     pub duckdb_bin: PathBuf,
@@ -44,22 +63,43 @@ pub struct CliArgs {
     /// Run `INSTALL` before `LOAD` for extensions (default is `LOAD` only for pre-baked images).
     #[arg(long, default_value_t = false)]
     pub install_extensions: bool,
+}
 
-    /// Load `observefs` extension for filesystem I/O observability.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub enable_observefs: bool,
+impl DuckdbArgs {
+    /// Convert into [`DuckdbSessionConfig`].
+    pub fn into_session_config(self) -> DuckdbSessionConfig {
+        let mut session = DuckdbSessionConfig::default().duckdb_bin(self.duckdb_bin);
+        if let Some(dir) = self.extension_dir {
+            session = session.extension_directory(dir);
+        }
+        if let Some(dir) = self.temp_dir {
+            session = session.temp_directory(dir);
+        }
+        if let Some(limit) = self.memory_limit {
+            session = session.memory_limit(limit);
+        }
+        if let Some(threads) = self.threads {
+            session = session.threads(threads);
+        }
+        session
+    }
+}
 
+/// Quack remote protocol server settings (`CALL quack_serve(...)`).
+#[derive(Args, Debug, Clone)]
+#[command(next_help_heading = "Quack")]
+pub struct QuackArgs {
     /// Quack listen URI (e.g. "quack:0.0.0.0:9494").
     #[arg(long, default_value = "quack:0.0.0.0:9494")]
-    pub listen_uri: String,
+    pub quack_listen_uri: String,
 
     /// Allow `quack_serve` to bind to non-local hostnames (e.g. `0.0.0.0`).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub allow_other_hostname: bool,
+    pub quack_allow_other_hostname: bool,
 
     /// Disable TLS on `quack_serve` (default `true` for cluster-internal ClusterIP).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub disable_ssl: bool,
+    pub quack_disable_ssl: bool,
 
     /// Quack authentication token.
     #[arg(long)]
@@ -68,32 +108,84 @@ pub struct CliArgs {
     /// File containing the Quack authentication token (e.g. mounted K8s Secret).
     #[arg(long)]
     pub quack_token_file: Option<PathBuf>,
+}
 
+impl QuackArgs {
+    /// Resolve and validate [`QuackServeConfig`].
+    pub fn into_quack_config(self) -> Result<QuackServeConfig> {
+        let token = resolve_secret_value(
+            "quack_token",
+            self.quack_token,
+            self.quack_token_file.as_deref(),
+        )?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "quack authentication token is required (--quack-token or --quack-token-file)"
+            )
+        })?;
+
+        let quack = QuackServeConfig::new(self.quack_listen_uri, token)
+            .allow_other_hostname(self.quack_allow_other_hostname)
+            .disable_ssl(self.quack_disable_ssl);
+        quack.validate()?;
+        Ok(quack)
+    }
+}
+
+/// `duckdb_object_storage` mount and SlateDB cache settings.
+#[derive(Args, Debug, Clone)]
+#[command(next_help_heading = "Object Storage (duckdb_object_storage)")]
+pub struct ObjectStorageArgs {
     /// `duckdb_object_storage` backend type.
     #[arg(long, value_enum, default_value_t = BackendKind::Local)]
-    pub backend: BackendKind,
+    pub objfs_backend: BackendKind,
 
     /// Logical database name under `duckdb_objfs://` (e.g. "main.db").
     #[arg(long, default_value = "main.db")]
-    pub db_name: String,
+    pub objfs_db_name: String,
 
     /// Catalog alias for the attached object-storage database (e.g. "objdb").
     #[arg(long, default_value = "objdb")]
-    pub db_alias: String,
+    pub objfs_db_alias: String,
 
-    /// Root directory when `--backend local`.
+    /// Root directory when `--objfs-backend local`.
     #[arg(long, default_value = ".duckdb_objfs")]
-    pub local_root: PathBuf,
+    pub objfs_local_root: PathBuf,
 
-    /// S3 bucket name when `--backend s3`.
+    /// SlateDB Foyer data-block cache size in bytes.
+    #[arg(long)]
+    pub objfs_memory_cache_bytes: Option<u64>,
+
+    /// SlateDB Foyer SST metadata cache size in bytes.
+    #[arg(long)]
+    pub objfs_metadata_cache_bytes: Option<u64>,
+
+    /// SlateDB Foyer cache shard count (`0` selects CPU count).
+    #[arg(long)]
+    pub objfs_cache_shards: Option<u64>,
+
+    /// Local directory for SlateDB persistent SST cache.
+    #[arg(long)]
+    pub objfs_persistent_cache_path: Option<PathBuf>,
+
+    /// SlateDB persistent SST cache size in bytes.
+    #[arg(long)]
+    pub objfs_persistent_cache_bytes: Option<u64>,
+}
+
+/// S3 backend and `CREATE SECRET (TYPE S3, ...)` settings.
+#[derive(Args, Debug, Clone)]
+#[command(next_help_heading = "S3 Backend")]
+pub struct S3Args {
+    /// S3 bucket name when `--objfs-backend s3`.
     #[arg(long)]
     pub s3_bucket: Option<String>,
 
-    /// S3 key prefix when `--backend s3`.
+    /// S3 key prefix when `--objfs-backend s3`.
     #[arg(long, default_value = "duckdb_objfs")]
     pub s3_root: String,
 
-    /// S3 region when `--backend s3` (e.g. "us-east-1").
+    /// S3 region when `--objfs-backend s3` (e.g. "us-east-1").
     #[arg(long)]
     pub s3_region: Option<String>,
 
@@ -132,26 +224,140 @@ pub struct CliArgs {
     /// File containing optional static S3 session token.
     #[arg(long)]
     pub s3_session_token_file: Option<PathBuf>,
+}
 
-    /// SlateDB Foyer data-block cache size in bytes.
-    #[arg(long)]
-    pub objfs_memory_cache_bytes: Option<u64>,
+impl S3Args {
+    /// Resolve and validate an S3 backend and its DuckDB `TYPE S3` secret.
+    pub fn into_backend_and_secret(
+        self,
+        db_name: &str,
+    ) -> Result<(ObjectFsBackend, S3SecretConfig)> {
+        let bucket = self
+            .s3_bucket
+            .ok_or_else(|| anyhow::anyhow!("--s3-bucket is required when --objfs-backend s3"))?;
+        let region = self
+            .s3_region
+            .ok_or_else(|| anyhow::anyhow!("--s3-region is required when --objfs-backend s3"))?;
 
-    /// SlateDB Foyer SST metadata cache size in bytes.
-    #[arg(long)]
-    pub objfs_metadata_cache_bytes: Option<u64>,
+        let credentials = match self.s3_auth {
+            S3AuthMode::CredentialChain => S3Credentials::CredentialChain { chain: None },
+            S3AuthMode::Anonymous => S3Credentials::Anonymous,
+            S3AuthMode::Static => {
+                let access_key_id = resolve_secret_value(
+                    "s3_access_key_id",
+                    self.s3_access_key_id,
+                    self.s3_access_key_id_file.as_deref(),
+                )?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--s3-access-key-id or --s3-access-key-id-file is required for --s3-auth static"
+                    )
+                })?;
+                let secret_access_key = resolve_secret_value(
+                    "s3_secret_access_key",
+                    self.s3_secret_access_key,
+                    self.s3_secret_access_key_file.as_deref(),
+                )?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--s3-secret-access-key or --s3-secret-access-key-file is required for --s3-auth static"
+                    )
+                })?;
+                let session_token = resolve_secret_value(
+                    "s3_session_token",
+                    self.s3_session_token,
+                    self.s3_session_token_file.as_deref(),
+                )?;
+                S3Credentials::Static {
+                    access_key_id,
+                    secret_access_key,
+                    session_token,
+                }
+            }
+        };
 
-    /// SlateDB Foyer cache shard count (`0` selects CPU count).
-    #[arg(long)]
-    pub objfs_cache_shards: Option<u64>,
+        let backend = ObjectFsBackend::S3 {
+            bucket,
+            root: self.s3_root,
+        };
+        let temp_mount = ObjectStorageMount::new(db_name, backend.clone());
 
-    /// Local directory for SlateDB persistent SST cache.
-    #[arg(long)]
-    pub objfs_persistent_cache_path: Option<PathBuf>,
+        let mut secret = S3SecretConfig::new("duckdb_objfs_s3", region)
+            .temporary(false)
+            .with_credentials(credentials);
+        if let Some(ep) = self.s3_endpoint {
+            secret = secret.with_endpoint(ep);
+        }
+        if let Some(style) = self.s3_url_style {
+            secret = secret.with_url_style(style.into());
+        }
+        if let Some(scope) = temp_mount.s3_scope() {
+            secret = secret.with_scope(scope);
+        }
+        secret.to_sql()?;
+        Ok((backend, secret))
+    }
+}
 
-    /// SlateDB persistent SST cache size in bytes.
+/// `cache_httpfs` caching policy settings for remote HTTP/S3 reads.
+#[derive(Args, Debug, Clone)]
+#[command(next_help_heading = "Cache HTTPFS (cache_httpfs)")]
+pub struct CacheHttpfsArgs {
+    /// `cache_httpfs` cache type; omit to leave `cache_httpfs` defaults untouched.
+    #[arg(long, value_enum)]
+    pub cache_httpfs_type: Option<CacheHttpfsType>,
+
+    /// Size of each cached block in bytes (default: 512 KiB).
+    #[arg(long, default_value_t = 524_288)]
+    pub cache_httpfs_block_size: u64,
+
+    /// Maximum number of blocks held in memory (or memory read-through layer for `on-disk`).
+    #[arg(long, default_value_t = 256)]
+    pub cache_httpfs_max_in_mem_blocks: u64,
+
+    /// Local directory for `on-disk` cache storage.
     #[arg(long)]
-    pub objfs_persistent_cache_bytes: Option<u64>,
+    pub cache_httpfs_directory: Option<PathBuf>,
+
+    /// Minimum free disk space in bytes before `on-disk` eviction (`0` uses extension default).
+    #[arg(long, default_value_t = 0)]
+    pub cache_httpfs_min_free_disk_bytes: u64,
+}
+
+impl CacheHttpfsArgs {
+    /// Convert into an optional validated [`CachePolicy`].
+    pub fn into_cache_policy(self) -> Result<Option<CachePolicy>> {
+        let Some(cache_type) = self.cache_httpfs_type else {
+            return Ok(None);
+        };
+        let policy = match cache_type {
+            CacheHttpfsType::InMemory => CachePolicy::InMemory {
+                block_size: self.cache_httpfs_block_size,
+                max_blocks: self.cache_httpfs_max_in_mem_blocks,
+            },
+            CacheHttpfsType::OnDisk => CachePolicy::OnDisk {
+                directory: self.cache_httpfs_directory,
+                block_size: self.cache_httpfs_block_size,
+                max_in_memory_blocks: self.cache_httpfs_max_in_mem_blocks,
+                min_free_disk_bytes: self.cache_httpfs_min_free_disk_bytes,
+            },
+        };
+        policy.validate()?;
+        Ok(Some(policy))
+    }
+}
+
+/// Logging and filesystem observability settings.
+#[derive(Args, Debug, Clone)]
+#[command(next_help_heading = "Observability")]
+pub struct ObservabilityArgs {
+    /// Logging verbosity level.
+    #[arg(long, value_enum, default_value_t = LogLevel::Info)]
+    pub log_level: LogLevel,
+
+    /// Load `observefs` extension for filesystem I/O observability.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub enable_observefs: bool,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +410,12 @@ impl From<UrlStyleArg> for S3UrlStyle {
     }
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheHttpfsType {
+    InMemory,
+    OnDisk,
+}
+
 /// Resolved, validated server configuration.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -212,6 +424,7 @@ pub struct ServerConfig {
     pub install_extensions: bool,
     pub enable_observefs: bool,
     pub s3_secret: Option<S3SecretConfig>,
+    pub cache_httpfs: Option<CachePolicy>,
     pub mount: ObjectStorageMount,
     pub quack: QuackServeConfig,
 }
@@ -219,132 +432,48 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// Resolve and validate [`ServerConfig`] from CLI arguments.
     pub fn from_cli(cli: CliArgs) -> Result<Self> {
-        let mut session = DuckdbSessionConfig::default().duckdb_bin(cli.duckdb_bin);
-        if let Some(dir) = cli.extension_dir {
-            session = session.extension_directory(dir);
-        }
-        if let Some(dir) = cli.temp_dir {
-            session = session.temp_directory(dir);
-        }
-        if let Some(limit) = cli.memory_limit {
-            session = session.memory_limit(limit);
-        }
-        if let Some(threads) = cli.threads {
-            session = session.threads(threads);
-        }
+        let install_extensions = cli.duckdb.install_extensions;
+        let session = cli.duckdb.into_session_config();
+        let quack = cli.quack.into_quack_config()?;
+        let cache_httpfs = cli.cache_httpfs.into_cache_policy()?;
 
-        let quack_token = resolve_secret_value(
-            "quack_token",
-            cli.quack_token,
-            cli.quack_token_file.as_deref(),
-        )?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "quack authentication token is required (--quack-token or --quack-token-file)"
-            )
-        })?;
-
-        let quack = QuackServeConfig::new(cli.listen_uri, quack_token)
-            .allow_other_hostname(cli.allow_other_hostname)
-            .disable_ssl(cli.disable_ssl);
-        quack.validate()?;
-
-        let cache = ObjfsCacheConfig {
-            memory_cache_size: cli.objfs_memory_cache_bytes,
-            metadata_cache_size: cli.objfs_metadata_cache_bytes,
-            cache_shards: cli.objfs_cache_shards,
-            persistent_cache_path: cli.objfs_persistent_cache_path,
-            persistent_cache_size: cli.objfs_persistent_cache_bytes,
+        let objfs_cache = ObjfsCacheConfig {
+            memory_cache_size: cli.object_storage.objfs_memory_cache_bytes,
+            metadata_cache_size: cli.object_storage.objfs_metadata_cache_bytes,
+            cache_shards: cli.object_storage.objfs_cache_shards,
+            persistent_cache_path: cli.object_storage.objfs_persistent_cache_path,
+            persistent_cache_size: cli.object_storage.objfs_persistent_cache_bytes,
             ..Default::default()
         };
 
-        let (backend, s3_secret) = match cli.backend {
+        let (backend, s3_secret) = match cli.object_storage.objfs_backend {
             BackendKind::Local => (
                 ObjectFsBackend::Local {
-                    root: cli.local_root,
+                    root: cli.object_storage.objfs_local_root,
                 },
                 None,
             ),
             BackendKind::Memory => (ObjectFsBackend::Memory, None),
             BackendKind::S3 => {
-                let bucket = cli
-                    .s3_bucket
-                    .ok_or_else(|| anyhow::anyhow!("--s3-bucket is required when --backend s3"))?;
-                let region = cli
-                    .s3_region
-                    .ok_or_else(|| anyhow::anyhow!("--s3-region is required when --backend s3"))?;
-
-                let credentials = match cli.s3_auth {
-                    S3AuthMode::CredentialChain => S3Credentials::CredentialChain { chain: None },
-                    S3AuthMode::Anonymous => S3Credentials::Anonymous,
-                    S3AuthMode::Static => {
-                        let access_key_id = resolve_secret_value(
-                            "s3_access_key_id",
-                            cli.s3_access_key_id,
-                            cli.s3_access_key_id_file.as_deref(),
-                        )?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "--s3-access-key-id or --s3-access-key-id-file is required for --s3-auth static"
-                            )
-                        })?;
-                        let secret_access_key = resolve_secret_value(
-                            "s3_secret_access_key",
-                            cli.s3_secret_access_key,
-                            cli.s3_secret_access_key_file.as_deref(),
-                        )?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "--s3-secret-access-key or --s3-secret-access-key-file is required for --s3-auth static"
-                            )
-                        })?;
-                        let session_token = resolve_secret_value(
-                            "s3_session_token",
-                            cli.s3_session_token,
-                            cli.s3_session_token_file.as_deref(),
-                        )?;
-                        S3Credentials::Static {
-                            access_key_id,
-                            secret_access_key,
-                            session_token,
-                        }
-                    }
-                };
-
-                let backend = ObjectFsBackend::S3 {
-                    bucket,
-                    root: cli.s3_root,
-                };
-                let temp_mount = ObjectStorageMount::new(&cli.db_name, backend.clone());
-
-                let mut secret = S3SecretConfig::new("duckdb_objfs_s3", region)
-                    .temporary(false)
-                    .with_credentials(credentials);
-                if let Some(ep) = cli.s3_endpoint {
-                    secret = secret.with_endpoint(ep);
-                }
-                if let Some(style) = cli.s3_url_style {
-                    secret = secret.with_url_style(style.into());
-                }
-                if let Some(scope) = temp_mount.s3_scope() {
-                    secret = secret.with_scope(scope);
-                }
-                secret.to_sql()?;
+                let (backend, secret) = cli
+                    .s3
+                    .into_backend_and_secret(&cli.object_storage.objfs_db_name)?;
                 (backend, Some(secret))
             }
         };
 
-        let mount = ObjectStorageMount::new(cli.db_name, backend)
-            .with_attach_alias(cli.db_alias)
-            .with_cache(cache);
+        let mount = ObjectStorageMount::new(cli.object_storage.objfs_db_name, backend)
+            .with_attach_alias(cli.object_storage.objfs_db_alias)
+            .with_cache(objfs_cache);
         mount.setup_sql(false)?;
 
         Ok(Self {
-            log_level: cli.log_level.into(),
+            log_level: cli.observability.log_level.into(),
             session,
-            install_extensions: cli.install_extensions,
-            enable_observefs: cli.enable_observefs,
+            install_extensions,
+            enable_observefs: cli.observability.enable_observefs,
             s3_secret,
+            cache_httpfs,
             mount,
             quack,
         })
@@ -359,7 +488,7 @@ impl ServerConfig {
         };
 
         let mut specs = Vec::with_capacity(4);
-        if self.s3_secret.is_some() {
+        if self.s3_secret.is_some() || self.cache_httpfs.is_some() {
             specs.push(ExtensionSpec::community("cache_httpfs").install_mode(mode));
         }
         specs.push(ExtensionSpec::community("duckdb_object_storage").install_mode(mode));
