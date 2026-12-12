@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/duckdb-cli-wrapper",
     "crates/server",
+    "crates/client",
 ]
 
 [workspace.package]
