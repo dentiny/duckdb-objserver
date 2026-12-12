@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: duckdb-objserver
+  labels:
+    app.kubernetes.io/name: duckdb-objserver
+spec:
+  # Cluster-internal access only; no Ingress/LoadBalancer exposure.
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: duckdb-objserver
+  ports:
+    - name: quack
+      port: 9494
+      targetPort: quack
+      protocol: TCP
