@@ -1,0 +1,96 @@
+services:
+  rustfs-perms:
+    image: alpine:3.21
+    network_mode: none
+    volumes:
+      - rustfs-data:/data
+    command: chown -R 10001:10001 /data
+
+  rustfs:
+    image: rustfs/rustfs:latest
+    depends_on:
+      rustfs-perms:
+        condition: service_completed_successfully
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: "0.0.0.0:9000"
+      RUSTFS_CONSOLE_ADDRESS: "0.0.0.0:9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+      RUSTFS_OBS_LOGGER_LEVEL: info
+    volumes:
+      - rustfs-data:/data
+
+  rustfs-init:
+    image: amazon/aws-cli:latest
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: rustfsadmin
+      AWS_SECRET_ACCESS_KEY: rustfsadmin
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: >
+      /bin/sh -c "
+      aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket duckdb-data 2>/dev/null ||
+      aws --endpoint-url http://rustfs:9000 s3api create-bucket --bucket duckdb-data
+      "
+
+  duckdb-objserver:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    depends_on:
+      rustfs-init:
+        condition: service_completed_successfully
+    ports:
+      - "9494:9494"
+    volumes:
+      - duckdb-tmp:/tmp/duckdb
+    command:
+      - "--duckdb-bin"
+      - "/usr/local/bin/duckdb"
+      - "--extension-dir"
+      - "/opt/duckdb/extensions"
+      - "--temp-dir"
+      - "/tmp/duckdb"
+      - "--quack-listen-uri"
+      - "quack:0.0.0.0:9494"
+      - "--quack-allow-other-hostname"
+      - "true"
+      - "--quack-disable-ssl"
+      - "true"
+      - "--quack-token"
+      - "local-dev-token"
+      - "--objfs-backend"
+      - "s3"
+      - "--objfs-db-name"
+      - "main.db"
+      - "--objfs-db-alias"
+      - "objdb"
+      - "--s3-bucket"
+      - "duckdb-data"
+      - "--s3-root"
+      - "duckdb_objfs"
+      - "--s3-region"
+      - "us-east-1"
+      - "--s3-endpoint"
+      - "http://rustfs:9000"
+      - "--s3-url-style"
+      - "path"
+      - "--s3-auth"
+      - "static"
+      - "--s3-access-key-id"
+      - "rustfsadmin"
+      - "--s3-secret-access-key"
+      - "rustfsadmin"
+      - "--log-level"
+      - "info"
+
+volumes:
+  rustfs-data:
+  duckdb-tmp:
