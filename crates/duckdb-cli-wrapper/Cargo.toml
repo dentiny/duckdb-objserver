@@ -3,7 +3,12 @@ name = "duckdb-cli-wrapper"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
 description = "Managed Rust session wrapper around an installed DuckDB CLI binary."
+keywords = ["duckdb", "cli", "sql", "database"]
+categories = ["database"]
 
 [dependencies]
 duckdb-util = { workspace = true }
