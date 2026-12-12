@@ -120,6 +120,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "duckdb-objclient"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "duckdb-cli-wrapper",
+ "duckdb-util",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "duckdb-objserver"
 version = "0.1.0"
 dependencies = [
