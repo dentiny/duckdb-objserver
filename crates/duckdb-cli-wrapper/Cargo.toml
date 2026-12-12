@@ -6,9 +6,6 @@ license.workspace = true
 description = "Managed Rust session wrapper around an installed DuckDB CLI binary."
 
 [dependencies]
+duckdb-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }
