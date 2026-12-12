@@ -122,17 +122,15 @@ impl ObjServer {
         }))
     }
 
-    /// Collect best-effort `duckdb_object_storage` and `observefs` metrics as JSON.
+    /// Collect best-effort `duckdb_object_storage` metrics as JSON.
     pub fn collect_metrics(&mut self) -> Value {
         let objfs_cache_stats = self.query_stats("SELECT * FROM duckdb_objfs_cache_stats();");
         let objfs_io_stats = self.query_stats("SELECT * FROM duckdb_objfs_io_stats();");
-        let observefs_profile = self.query_stats("SELECT * FROM observefs_get_profile();");
 
         json!({
             "duckdb_version": self.duckdb_version.as_str(),
             "objfs_cache_stats": objfs_cache_stats,
             "objfs_io_stats": objfs_io_stats,
-            "observefs_profile": observefs_profile,
         })
     }
 

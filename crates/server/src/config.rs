@@ -62,7 +62,7 @@ pub struct DuckdbArgs {
     #[arg(long)]
     pub threads: Option<usize>,
 
-    /// Run `INSTALL` before `LOAD` for extensions (default is `LOAD` only for pre-baked images).
+    /// Run `FORCE INSTALL` before `LOAD` for extensions (default is `LOAD` only for pre-baked images).
     #[arg(long, default_value_t = false)]
     pub install_extensions: bool,
 }
@@ -498,18 +498,17 @@ impl ServerConfig {
     /// Ordered list of extensions to load on server startup.
     pub fn extension_specs(&self) -> Vec<ExtensionSpec> {
         let mode = if self.install_extensions {
-            ExtensionInstallMode::Install
+            ExtensionInstallMode::ForceInstall
         } else {
             ExtensionInstallMode::LoadOnly
         };
 
-        let mut specs = Vec::with_capacity(5);
+        let mut specs = Vec::with_capacity(4);
         if self.s3_secret.is_some() || self.cache_httpfs.is_some() {
             specs.push(ExtensionSpec::community("cache_httpfs").install_mode(mode));
         }
         specs.push(ExtensionSpec::community("duck_schema").install_mode(mode));
         specs.push(ExtensionSpec::community("duckdb_object_storage").install_mode(mode));
-        specs.push(ExtensionSpec::community("observefs").install_mode(mode));
         specs.push(ExtensionSpec::core("quack").install_mode(mode));
         specs
     }

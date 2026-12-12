@@ -65,7 +65,6 @@ fn server_client_e2e_concurrency_schema_and_restart_persistence() {
     let metrics = server.collect_metrics();
     assert!(metrics.get("objfs_cache_stats").is_some());
     assert!(metrics.get("objfs_io_stats").is_some());
-    assert!(metrics.get("observefs_profile").is_some());
 
     // 2. Wrong token must fail to connect.
     let bad_client_cfg = build_client_config(port, "wrong-token");
