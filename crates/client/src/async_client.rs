@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use duckdb_cli_wrapper::Error as CliError;
+use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
 
 use crate::client::QuackClient;
@@ -205,6 +206,16 @@ impl AsyncQuackClient {
     pub async fn query_json(&self, sql: impl Into<String>) -> Result<Vec<serde_json::Value>> {
         let sql = sql.into();
         self.with_client(move |client| client.query_json(&sql))
+            .await
+    }
+
+    /// Execute a SQL query and deserialize each returned row into `T`.
+    pub async fn query_as<T>(&self, sql: impl Into<String>) -> Result<Vec<T>>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let sql = sql.into();
+        self.with_client(move |client| client.query_as::<T>(&sql))
             .await
     }
 
