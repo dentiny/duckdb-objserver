@@ -17,7 +17,7 @@ A single-pod Kubernetes DuckDB server backed by S3-compatible object storage ([`
 | --- | --- | --- |
 | `crates/duckdb-cli-wrapper` | `duckdb-cli-wrapper` | Managed long-lived `duckdb -no-agent -batch` subprocess wrapper with synchronized stdout/stderr sentinel framing and version compatibility helpers. |
 | `crates/server` | `duckdb-objserver` | Server CLI, lifecycle runner, admin `/healthz` & `/metrics` HTTP server, periodic `CHECKPOINT`, and E2E tests. |
-| `crates/client` | `duckdb-objclient` | Client library (`QuackClient`) and CLI for remote SQL execution, connectivity checks, and `duck_schema` migrations. |
+| `crates/client` | `duckdb-objclient` | Sync (`QuackClient`) and pooled Tokio async (`AsyncQuackClient`) client library + CLI for parameterized queries (`params!`), typed deserialization (`query_as` / `query_optional`), transactions (`with_transaction`), and `duck_schema` migrations. |
 
 ## Local Quickstart
 
@@ -66,6 +66,7 @@ cargo run -p duckdb-objclient -- \
   --quack-endpoint quack:127.0.0.1:9494 \
   --quack-token dev-token \
   schema-evolve \
+  --catalog objdb \
   --table users \
   --roll-forward-sql "CREATE TABLE users (id INTEGER);" \
   --rollback-sql "DROP TABLE users;" \
@@ -75,11 +76,57 @@ cargo run -p duckdb-objclient -- \
   --quack-endpoint quack:127.0.0.1:9494 \
   --quack-token dev-token \
   schema-rollback \
+  --catalog objdb \
   --table users \
   --steps 1
 ```
 
-### 4. Run end-to-end tests
+### 4. Rust Client Library (`AsyncQuackClient`)
+
+`duckdb-objclient` provides a pooled Tokio client (`AsyncQuackClient`) with DuckDB-native parameterized queries (`PREPARE`/`EXECUTE`/`DEALLOCATE`), typed `serde` row deserialization, and pinned-session transactions:
+
+```rust
+use duckdb_objclient::{params, AsyncQuackClient, ClientConfig, ConnectionMode, QuackPoolConfig};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Event {
+    id: i64,
+    msg: String,
+}
+
+let pool = AsyncQuackClient::connect_with_pool(
+    client_cfg,
+    QuackPoolConfig::default()
+        .with_max_size(4)
+        .with_connection_mode(ConnectionMode::Eager),
+)
+.await?;
+
+// Parameterized write + single-row typed lookup
+pool.execute_params(
+    "INSERT INTO objdb.main.events VALUES ($1, $2);",
+    params![1_i64, "hello"],
+)
+.await?;
+
+let event: Option<Event> = pool
+    .query_optional_params(
+        "SELECT id, msg FROM objdb.main.events WHERE id = $1;",
+        params![1_i64],
+    )
+    .await?;
+
+// Multi-statement transaction on a single pinned session (auto-COMMIT / auto-ROLLBACK)
+pool.with_transaction(|tx| {
+    let p = params![2_i64, "atomic"];
+    tx.execute_params("INSERT INTO objdb.main.events VALUES ($1, $2);", &p)?;
+    Ok(())
+})
+.await?;
+```
+
+### 5. Run end-to-end tests
 
 ```bash
 cargo test --workspace
