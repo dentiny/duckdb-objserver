@@ -115,6 +115,11 @@ impl QuackClient {
         &self.quack
     }
 
+    /// Return `true` if the underlying local `duckdb` CLI subprocess is still running.
+    pub fn is_alive(&mut self) -> bool {
+        self.session.is_alive()
+    }
+
     /// Detach the remote catalog (best-effort) and shut down the underlying DuckDB session.
     pub fn close(mut self) -> Result<()> {
         if let Err(err) = self.session.detach_database(&self.quack.alias) {

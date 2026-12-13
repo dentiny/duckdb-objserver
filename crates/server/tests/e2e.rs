@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::thread;
 
 use duckdb_cli_wrapper::DuckdbSessionConfig;
-use duckdb_objclient::{ClientConfig, QuackClient, SchemaEvolveRequest, SchemaRollbackRequest};
+use duckdb_objclient::{
+    AsyncQuackClient, ClientConfig, QuackClient, QuackPoolConfig, SchemaEvolveRequest,
+    SchemaRollbackRequest,
+};
 use duckdb_objserver::config::ServerConfig;
 use duckdb_objserver::runner::ObjServer;
 use duckdb_util::{ObjectFsBackend, ObjectStorageMount, QuackAttachConfig, QuackServeConfig};
@@ -157,4 +160,68 @@ fn server_client_e2e_concurrency_schema_and_restart_persistence() {
     );
     client2.close().expect("close client2");
     server2.shutdown().expect("shutdown server2");
+}
+
+#[tokio::test]
+async fn async_quack_client_pool_concurrency_and_close() {
+    let tmp = TempDir::new().expect("create tempdir");
+    let objfs_root = tmp.path().join("objfs");
+    let token = "async-pool-secret";
+    let port = pick_free_port();
+
+    let server_cfg = build_server_config(port, objfs_root, token);
+    let server = ObjServer::start(&server_cfg).expect("start ObjServer");
+
+    let client_cfg = build_client_config(port, token);
+    let pool_cfg = QuackPoolConfig::default().with_max_size(3);
+    let client = AsyncQuackClient::connect_with_pool(client_cfg, pool_cfg)
+        .await
+        .expect("connect AsyncQuackClient");
+    assert_eq!(client.idle_count(), 1);
+
+    client.ping().await.expect("ping");
+    client
+        .execute("CREATE TABLE objdb.main.async_items (id INTEGER, task INTEGER);")
+        .await
+        .expect("create table");
+
+    // Fan out 6 concurrent tasks over a pool capped at max_size=3.
+    const TASKS: usize = 6;
+    const ROWS_PER_TASK: usize = 4;
+    let mut handles = Vec::with_capacity(TASKS);
+    for task_id in 0..TASKS {
+        let pool = client.clone();
+        handles.push(tokio::spawn(async move {
+            for i in 0..ROWS_PER_TASK {
+                let id = task_id * 100 + i;
+                pool.execute(format!(
+                    "INSERT INTO objdb.main.async_items VALUES ({id}, {task_id});"
+                ))
+                .await
+                .expect("async insert");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("async task panicked");
+    }
+
+    assert!(client.idle_count() >= 1);
+    assert!(client.idle_count() <= 3);
+
+    let rows = client
+        .query_json("SELECT COUNT(*) AS cnt FROM objdb.main.async_items;")
+        .await
+        .expect("count async_items");
+    assert_eq!(
+        rows[0]["cnt"].as_i64(),
+        Some((TASKS * ROWS_PER_TASK) as i64)
+    );
+
+    // Graceful close drains idle sessions and rejects subsequent calls.
+    client.close().await.expect("close pool");
+    assert_eq!(client.idle_count(), 0);
+    assert!(client.ping().await.is_err());
+
+    server.shutdown().expect("shutdown server");
 }
