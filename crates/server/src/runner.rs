@@ -14,8 +14,12 @@ use crate::config::ServerConfig;
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A running `duckdb-objserver` instance backed by a managed `duckdb` CLI session.
+///
+/// Dropping `ObjServer` automatically performs a graceful shutdown (`stop_quack`,
+/// `CHECKPOINT`, `DETACH`, and subprocess exit). Call [`ObjServer::shutdown`] explicitly
+/// only when you need to inspect any shutdown error.
 pub struct ObjServer {
-    session: DuckdbSession,
+    session: Option<DuckdbSession>,
     duckdb_version: DuckdbVersion,
     db_alias: String,
     quack_info: QuackServeInfo,
@@ -85,11 +89,17 @@ impl ObjServer {
         );
 
         Ok(Self {
-            session,
+            session: Some(session),
             duckdb_version,
             db_alias: cfg.mount.attach_alias.clone(),
             quack_info,
         })
+    }
+
+    fn session_mut(&mut self) -> Result<&mut DuckdbSession> {
+        self.session
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("duckdb-objserver session is already shut down"))
     }
 
     /// Return the server's detected DuckDB version.
@@ -104,14 +114,14 @@ impl ObjServer {
 
     /// Non-blocking check for whether the underlying `duckdb` child process has exited.
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
-        self.session
+        self.session_mut()?
             .try_wait()
             .context("failed to poll duckdb process status")
     }
 
     /// Run a lightweight `SELECT 1;` health check against the DuckDB session.
     pub fn health_check(&mut self) -> Result<Value> {
-        self.session
+        self.session_mut()?
             .execute("SELECT 1;")
             .context("duckdb health check failed")?;
         Ok(json!({
@@ -135,13 +145,14 @@ impl ObjServer {
 
     /// Run `CHECKPOINT` on the attached object-storage database.
     pub fn checkpoint(&mut self) -> Result<()> {
-        self.session
-            .checkpoint(&self.db_alias)
-            .with_context(|| format!("failed to checkpoint `{}`", self.db_alias))
+        let alias = self.db_alias.clone();
+        self.session_mut()?
+            .checkpoint(&alias)
+            .with_context(|| format!("failed to checkpoint `{alias}`"))
     }
 
     fn query_stats(&mut self, sql: &str) -> Value {
-        match self.session.query_json(sql) {
+        match self.session_mut().and_then(|s| Ok(s.query_json(sql)?)) {
             Ok(rows) => Value::Array(rows),
             Err(err) => json!({ "error": err.to_string() }),
         }
@@ -151,30 +162,38 @@ impl ObjServer {
     /// and exit the `duckdb` subprocess.
     ///
     /// Runs every cleanup step even if an earlier step fails so SlateDB flushes and releases
-    /// its writer fence before the process exits.
+    /// its writer fence before the process exits. Also invoked automatically on [`Drop`].
     pub fn shutdown(mut self) -> Result<()> {
+        self.shutdown_inner()
+    }
+
+    fn shutdown_inner(&mut self) -> Result<()> {
+        let Some(mut session) = self.session.take() else {
+            return Ok(());
+        };
+
         let mut first_err: Option<anyhow::Error> = None;
 
         tracing::info!(listen_uri = %self.quack_info.listen_uri, "stopping quack server");
-        if let Err(err) = self.session.stop_quack(&self.quack_info.listen_uri) {
+        if let Err(err) = session.stop_quack(&self.quack_info.listen_uri) {
             tracing::warn!(error = %err, "failed to stop quack server cleanly");
             first_err.get_or_insert_with(|| err.into());
         }
 
         tracing::info!(alias = %self.db_alias, "checkpointing object storage database");
-        if let Err(err) = self.session.checkpoint(&self.db_alias) {
+        if let Err(err) = session.checkpoint(&self.db_alias) {
             tracing::warn!(error = %err, alias = %self.db_alias, "failed to checkpoint database");
             first_err.get_or_insert_with(|| err.into());
         }
 
         tracing::info!(alias = %self.db_alias, "detaching object storage database");
-        if let Err(err) = self.session.detach_database(&self.db_alias) {
+        if let Err(err) = session.detach_database(&self.db_alias) {
             tracing::warn!(error = %err, alias = %self.db_alias, "failed to detach database");
             first_err.get_or_insert_with(|| err.into());
         }
 
         tracing::info!("shutting down duckdb session");
-        if let Err(err) = self.session.shutdown() {
+        if let Err(err) = session.shutdown() {
             tracing::warn!(error = %err, "failed to shut down duckdb session cleanly");
             first_err.get_or_insert_with(|| err.into());
         }
@@ -185,6 +204,14 @@ impl ObjServer {
 
         tracing::info!("duckdb-objserver stopped cleanly");
         Ok(())
+    }
+}
+
+impl Drop for ObjServer {
+    fn drop(&mut self) {
+        if let Err(err) = self.shutdown_inner() {
+            tracing::warn!(error = %err, "failed to shut down duckdb-objserver cleanly on drop");
+        }
     }
 }
 
