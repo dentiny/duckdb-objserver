@@ -170,7 +170,7 @@ async fn async_quack_client_pool_concurrency_and_close() {
     let port = pick_free_port();
 
     let server_cfg = build_server_config(port, objfs_root, token);
-    let server = ObjServer::start(&server_cfg).expect("start ObjServer");
+    let _server = ObjServer::start(&server_cfg).expect("start ObjServer");
 
     let client_cfg = build_client_config(port, token);
     let pool_cfg = QuackPoolConfig::default().with_max_size(3);
@@ -222,6 +222,5 @@ async fn async_quack_client_pool_concurrency_and_close() {
     client.close().await.expect("close pool");
     assert_eq!(client.idle_count(), 0);
     assert!(client.ping().await.is_err());
-
-    server.shutdown().expect("shutdown server");
+    // `_server` shuts down gracefully on drop (stop_quack -> checkpoint -> detach -> exit).
 }
