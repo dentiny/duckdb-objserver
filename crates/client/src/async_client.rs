@@ -83,9 +83,11 @@ struct PoolInner {
 /// blocking CLI I/O onto Tokio's blocking thread pool so concurrent async tasks do not
 /// serialize on a single mutex or starve the async runtime.
 ///
-/// Dead local `duckdb` subprocess sessions are automatically evicted from the pool so
-/// subsequent checkouts spawn a fresh session cleanly, without blindly retrying
-/// potentially non-idempotent SQL statements.
+/// Dead local `duckdb` subprocess sessions and stale remote `quack` sessions (for example,
+/// after a `duckdb-objserver` restart returning `Invalid connection id`) are automatically
+/// evicted from the pool. Built-in query/execute methods transparently reconnect once when a
+/// reused idle session fails with a fatal session/transport error, and [`Self::with_client`] /
+/// [`Self::with_transaction`] validate reused idle sessions before invoking the caller's closure.
 #[derive(Clone)]
 pub struct AsyncQuackClient {
     inner: Arc<PoolInner>,
@@ -136,18 +138,12 @@ impl AsyncQuackClient {
         self.inner.idle.lock().map(|guard| guard.len()).unwrap_or(0)
     }
 
-    /// Check out a [`QuackClient`] from the pool and run a blocking operation on Tokio's
-    /// blocking thread pool.
-    pub async fn with_client<T, F>(&self, op: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut QuackClient) -> Result<T> + Send + 'static,
-    {
+    async fn acquire_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
         if self.inner.closed.load(Ordering::Acquire) {
             bail!("AsyncQuackClient pool is closed");
         }
 
-        let permit = match self.inner.pool_config.acquire_timeout {
+        match self.inner.pool_config.acquire_timeout {
             Some(timeout) => tokio::time::timeout(
                 timeout,
                 Arc::clone(&self.inner.permits).acquire_owned(),
@@ -159,13 +155,26 @@ impl AsyncQuackClient {
                     self.inner.pool_config.max_size
                 )
             })?
-            .context("AsyncQuackClient pool is closed")?,
+            .context("AsyncQuackClient pool is closed"),
             None => Arc::clone(&self.inner.permits)
                 .acquire_owned()
                 .await
-                .context("AsyncQuackClient pool is closed")?,
-        };
+                .context("AsyncQuackClient pool is closed"),
+        }
+    }
 
+    /// Check out a [`QuackClient`] from the pool and run a blocking operation on Tokio's
+    /// blocking thread pool.
+    ///
+    /// When reusing an idle session, a lightweight `ping` verifies the remote `quack`
+    /// session is still valid before invoking `op`, transparently reconnecting if the
+    /// remote server restarted.
+    pub async fn with_client<T, F>(&self, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut QuackClient) -> Result<T> + Send + 'static,
+    {
+        let permit = self.acquire_permit().await?;
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -174,23 +183,74 @@ impl AsyncQuackClient {
                 bail!("AsyncQuackClient pool is closed");
             }
 
-            let mut client = take_healthy_or_connect(&inner)?;
+            let (mut client, from_idle) = take_healthy_or_connect(&inner)?;
+            if from_idle {
+                if let Err(err) = client.ping() {
+                    if is_session_fatal_error(&err) {
+                        tracing::debug!(
+                            "reconnecting stale pooled QuackClient session before with_client: {err:#}"
+                        );
+                        let _ = client.close();
+                        drain_idle(&inner);
+                        client = QuackClient::connect(&inner.client_config)?;
+                    } else {
+                        return_or_evict(&inner, client, false);
+                        return Err(err);
+                    }
+                }
+            }
+
             let result = op(&mut client);
+            let keep_alive = match &result {
+                Ok(_) => client.is_alive(),
+                Err(err) => client.is_alive() && !is_session_fatal_error(err),
+            };
+            return_or_evict(&inner, client, keep_alive);
+            result
+        })
+        .await
+        .context("quack worker task panicked")?
+    }
+
+    /// Internal helper for repeatable single-shot client operations that can safely retry
+    /// once on a fresh connection if a reused idle session fails with a fatal session/transport
+    /// error (e.g. `Invalid connection id` after `duckdb-objserver` restarts).
+    async fn with_client_retry<T, F>(&self, mut op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnMut(&mut QuackClient) -> Result<T> + Send + 'static,
+    {
+        let permit = self.acquire_permit().await?;
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+
+            if inner.closed.load(Ordering::Acquire) {
+                bail!("AsyncQuackClient pool is closed");
+            }
+
+            let (mut client, from_idle) = take_healthy_or_connect(&inner)?;
+            let mut result = op(&mut client);
+
+            if from_idle {
+                if let Err(ref err) = result {
+                    if is_session_fatal_error(err) {
+                        tracing::debug!(
+                            "reconnecting stale pooled QuackClient session after fatal error: {err:#}"
+                        );
+                        let _ = client.close();
+                        drain_idle(&inner);
+                        client = QuackClient::connect(&inner.client_config)?;
+                        result = op(&mut client);
+                    }
+                }
+            }
 
             let keep_alive = match &result {
                 Ok(_) => client.is_alive(),
                 Err(err) => client.is_alive() && !is_session_fatal_error(err),
             };
-
-            if keep_alive && !inner.closed.load(Ordering::Acquire) {
-                if let Ok(mut guard) = inner.idle.lock() {
-                    guard.push(client);
-                }
-            } else {
-                tracing::debug!("evicting unhealthy or closed QuackClient session from pool");
-                let _ = client.close();
-            }
-
+            return_or_evict(&inner, client, keep_alive);
             result
         })
         .await
@@ -200,7 +260,8 @@ impl AsyncQuackClient {
     /// Execute one or more SQL statements and discard any returned rows.
     pub async fn execute(&self, sql: impl Into<String>) -> Result<()> {
         let sql = sql.into();
-        self.with_client(move |client| client.execute(&sql)).await
+        self.with_client_retry(move |client| client.execute(&sql))
+            .await
     }
 
     /// Render `$1`, `$2`, ... placeholders with `params` and execute the SQL statement(s).
@@ -210,14 +271,14 @@ impl AsyncQuackClient {
         params: Vec<SqlParam>,
     ) -> Result<()> {
         let sql = sql.into();
-        self.with_client(move |client| client.execute_params(&sql, &params))
+        self.with_client_retry(move |client| client.execute_params(&sql, &params))
             .await
     }
 
     /// Execute a SQL query and parse the returned JSON rows.
     pub async fn query_json(&self, sql: impl Into<String>) -> Result<Vec<serde_json::Value>> {
         let sql = sql.into();
-        self.with_client(move |client| client.query_json(&sql))
+        self.with_client_retry(move |client| client.query_json(&sql))
             .await
     }
 
@@ -228,7 +289,7 @@ impl AsyncQuackClient {
         params: Vec<SqlParam>,
     ) -> Result<Vec<serde_json::Value>> {
         let sql = sql.into();
-        self.with_client(move |client| client.query_json_params(&sql, &params))
+        self.with_client_retry(move |client| client.query_json_params(&sql, &params))
             .await
     }
 
@@ -238,7 +299,7 @@ impl AsyncQuackClient {
         T: DeserializeOwned + Send + 'static,
     {
         let sql = sql.into();
-        self.with_client(move |client| client.query_as::<T>(&sql))
+        self.with_client_retry(move |client| client.query_as::<T>(&sql))
             .await
     }
 
@@ -252,7 +313,7 @@ impl AsyncQuackClient {
         T: DeserializeOwned + Send + 'static,
     {
         let sql = sql.into();
-        self.with_client(move |client| client.query_as_params::<T>(&sql, &params))
+        self.with_client_retry(move |client| client.query_as_params::<T>(&sql, &params))
             .await
     }
 
@@ -262,7 +323,7 @@ impl AsyncQuackClient {
         T: DeserializeOwned + Send + 'static,
     {
         let sql = sql.into();
-        self.with_client(move |client| client.query_optional::<T>(&sql))
+        self.with_client_retry(move |client| client.query_optional::<T>(&sql))
             .await
     }
 
@@ -277,19 +338,20 @@ impl AsyncQuackClient {
         T: DeserializeOwned + Send + 'static,
     {
         let sql = sql.into();
-        self.with_client(move |client| client.query_optional_params::<T>(&sql, &params))
+        self.with_client_retry(move |client| client.query_optional_params::<T>(&sql, &params))
             .await
     }
 
     /// Execute a SQL query and return the raw JSON stdout payload.
     pub async fn query_raw(&self, sql: impl Into<String>) -> Result<String> {
         let sql = sql.into();
-        self.with_client(move |client| client.query_raw(&sql)).await
+        self.with_client_retry(move |client| client.query_raw(&sql))
+            .await
     }
 
     /// Run a lightweight connectivity check (`SELECT 1 AS ok`).
     pub async fn ping(&self) -> Result<()> {
-        self.with_client(QuackClient::ping).await
+        self.with_client_retry(QuackClient::ping).await
     }
 
     /// Check out a single pinned session from the pool and run `op` inside a DuckDB
@@ -305,7 +367,7 @@ impl AsyncQuackClient {
 
     /// Apply a versioned schema evolution using the `duck_schema` extension.
     pub async fn schema_evolve(&self, req: SchemaEvolveRequest) -> Result<Vec<serde_json::Value>> {
-        self.with_client(move |client| client.schema_evolve(&req))
+        self.with_client_retry(move |client| client.schema_evolve(&req))
             .await
     }
 
@@ -314,7 +376,7 @@ impl AsyncQuackClient {
         &self,
         req: SchemaRollbackRequest,
     ) -> Result<Vec<serde_json::Value>> {
-        self.with_client(move |client| client.schema_rollback(&req))
+        self.with_client_retry(move |client| client.schema_rollback(&req))
             .await
     }
 
@@ -351,7 +413,7 @@ impl AsyncQuackClient {
     }
 }
 
-fn take_healthy_or_connect(inner: &PoolInner) -> Result<QuackClient> {
+fn take_healthy_or_connect(inner: &PoolInner) -> Result<(QuackClient, bool)> {
     loop {
         let maybe_client = inner
             .idle
@@ -362,26 +424,70 @@ fn take_healthy_or_connect(inner: &PoolInner) -> Result<QuackClient> {
         match maybe_client {
             Some(mut client) => {
                 if client.is_alive() {
-                    return Ok(client);
+                    return Ok((client, true));
                 }
                 tracing::debug!("dropping exited idle QuackClient session before reuse");
                 drop(client);
             }
-            None => return QuackClient::connect(&inner.client_config),
+            None => return Ok((QuackClient::connect(&inner.client_config)?, false)),
         }
+    }
+}
+
+fn return_or_evict(inner: &PoolInner, client: QuackClient, keep_alive: bool) {
+    if keep_alive && !inner.closed.load(Ordering::Acquire) {
+        if let Ok(mut guard) = inner.idle.lock() {
+            guard.push(client);
+        }
+    } else {
+        tracing::debug!("evicting unhealthy or closed QuackClient session from pool");
+        let _ = client.close();
+    }
+}
+
+fn drain_idle(inner: &PoolInner) {
+    let drained = match inner.idle.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(_) => return,
+    };
+    for client in drained {
+        let _ = client.close();
     }
 }
 
 fn is_session_fatal_error(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(cli_err) = cause.downcast_ref::<CliError>() {
-            return matches!(
-                cli_err,
-                CliError::ProcessExited { .. } | CliError::Closed(_) | CliError::Io(_)
-            );
+            match cli_err {
+                CliError::ProcessExited { .. } | CliError::Closed(_) | CliError::Io(_) => {
+                    return true;
+                }
+                CliError::Sql(inner) => {
+                    return is_remote_session_error_message(&inner.message);
+                }
+                _ => {}
+            }
         }
     }
     false
+}
+
+fn is_remote_session_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "invalid connection id",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "broken pipe",
+        "unexpected eof",
+        "not connected",
+        "server closed",
+        "transport error",
+        "failed to connect",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 #[cfg(test)]
@@ -404,5 +510,21 @@ mod tests {
         assert_eq!(cfg.acquire_timeout, Some(Duration::from_secs(5)));
         assert_eq!(cfg.connection_mode, ConnectionMode::Lazy);
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn classifies_remote_quack_session_errors_as_fatal() {
+        let stale = anyhow::Error::new(CliError::sql(
+            "Invalid Input Error: Invalid connection id",
+        ));
+        assert!(is_session_fatal_error(&stale));
+
+        let reset = anyhow::Error::new(CliError::sql("IO Error: Connection reset by peer"));
+        assert!(is_session_fatal_error(&reset));
+
+        let normal_sql = anyhow::Error::new(CliError::sql(
+            "Constraint Error: Duplicate key \"k\" violates primary key constraint",
+        ));
+        assert!(!is_session_fatal_error(&normal_sql));
     }
 }

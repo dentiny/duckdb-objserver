@@ -325,3 +325,68 @@ async fn async_quack_client_pool_concurrency_and_close() {
     assert!(client.ping().await.is_err());
     // `_server` shuts down gracefully on drop (stop_quack -> checkpoint -> detach -> exit).
 }
+
+#[tokio::test]
+async fn async_quack_client_reconnects_after_server_restart() {
+    #[derive(Debug, Deserialize)]
+    struct CountRow {
+        cnt: i64,
+    }
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let objfs_root = tmp.path().join("objfs");
+    let token = "e2e-restart-token";
+    let port = pick_free_port();
+
+    let server_cfg = build_server_config(port, objfs_root.clone(), token);
+    let server = ObjServer::start(&server_cfg).expect("start ObjServer");
+
+    let client = AsyncQuackClient::connect_with_pool(
+        build_client_config(port, token),
+        QuackPoolConfig::default().with_max_size(2),
+    )
+    .await
+    .expect("connect AsyncQuackClient");
+
+    client
+        .execute("CREATE TABLE objdb.main.restart_items (id INTEGER);")
+        .await
+        .expect("create table");
+    client
+        .execute_params(
+            "INSERT INTO objdb.main.restart_items VALUES ($1);",
+            params![1_i64],
+        )
+        .await
+        .expect("insert row");
+
+    // Restart the server on the same port while warm idle sessions remain in the pool.
+    server.shutdown().expect("shutdown ObjServer");
+    let _restarted = ObjServer::start(&server_cfg).expect("restart ObjServer");
+
+    // Built-in query method transparently evicts stale sessions and reconnects once.
+    let counts: Vec<CountRow> = client
+        .query_as_params(
+            "SELECT COUNT(*) AS cnt FROM objdb.main.restart_items WHERE id = $1;",
+            params![1_i64],
+        )
+        .await
+        .expect("query_as_params after server restart");
+    assert_eq!(counts[0].cnt, 1);
+
+    // Restart again and verify `with_client` also transparently reconnects before invoking `op`.
+    _restarted.shutdown().expect("shutdown ObjServer again");
+    let _restarted2 = ObjServer::start(&server_cfg).expect("restart ObjServer second time");
+
+    let cnt: i64 = client
+        .with_client(|c| {
+            let rows: Vec<CountRow> =
+                c.query_as("SELECT COUNT(*) AS cnt FROM objdb.main.restart_items;")?;
+            Ok(rows[0].cnt)
+        })
+        .await
+        .expect("with_client after second server restart");
+    assert_eq!(cnt, 1);
+
+    client.close().await.expect("close pool");
+}
