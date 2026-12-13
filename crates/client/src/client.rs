@@ -146,6 +146,33 @@ impl QuackClient {
         self.execute("SELECT 1 AS ok")
     }
 
+    /// Run a closure inside a DuckDB transaction (`BEGIN TRANSACTION` ... `COMMIT`),
+    /// automatically issuing `ROLLBACK` if the closure returns `Err` or panics.
+    pub fn with_transaction<T, F>(&mut self, op: F) -> Result<T>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        self.execute("BEGIN TRANSACTION;")
+            .context("failed to begin transaction")?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(self))) {
+            Ok(Ok(val)) => {
+                if let Err(err) = self.execute("COMMIT;") {
+                    let _ = self.session.execute("ROLLBACK;");
+                    return Err(err).context("failed to commit transaction");
+                }
+                Ok(val)
+            }
+            Ok(Err(err)) => {
+                let _ = self.session.execute("ROLLBACK;");
+                Err(err)
+            }
+            Err(payload) => {
+                let _ = self.session.execute("ROLLBACK;");
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+
     /// Apply a versioned schema evolution using the `duck_schema` extension.
     pub fn schema_evolve(&mut self, req: &SchemaEvolveRequest) -> Result<Vec<serde_json::Value>> {
         let sql = req.to_sql()?;

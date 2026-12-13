@@ -268,6 +268,33 @@ async fn async_quack_client_pool_concurrency_and_close() {
     assert_eq!(notes[0].body, tricky);
     assert_eq!(notes[0].meta, None);
 
+    // Multi-statement transactions: commit persists all writes; error rolls back cleanly.
+    client
+        .with_transaction(|tx| {
+            let p1 = params![2_i64, "tx-ok-1", None::<&str>];
+            tx.execute_params("INSERT INTO objdb.main.notes VALUES ($1, $2, $3);", &p1)?;
+            let p2 = params![3_i64, "tx-ok-2", None::<&str>];
+            tx.execute_params("INSERT INTO objdb.main.notes VALUES ($1, $2, $3);", &p2)?;
+            Ok(())
+        })
+        .await
+        .expect("committed transaction");
+
+    let tx_err: anyhow::Result<()> = client
+        .with_transaction(|tx| {
+            let p = params![4_i64, "tx-rolled-back", None::<&str>];
+            tx.execute_params("INSERT INTO objdb.main.notes VALUES ($1, $2, $3);", &p)?;
+            anyhow::bail!("abort transaction")
+        })
+        .await;
+    assert!(tx_err.is_err());
+
+    let note_counts: Vec<CountRow> = client
+        .query_as("SELECT COUNT(*) AS cnt FROM objdb.main.notes;")
+        .await
+        .expect("count notes after transactions");
+    assert_eq!(note_counts[0].cnt, 3);
+
     // Graceful close drains idle sessions and rejects subsequent calls.
     client.close().await.expect("close pool");
     assert_eq!(client.idle_count(), 0);
