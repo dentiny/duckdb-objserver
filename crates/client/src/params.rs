@@ -1,7 +1,11 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use anyhow::{bail, Result};
 use duckdb_util::sql_literal;
 
-/// A typed SQL parameter bound into `$1`, `$2`, ... placeholders.
+static PREPARE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// A typed SQL parameter bound to DuckDB `$1`, `$2`, ... prepared-statement placeholders.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SqlParam {
     Null,
@@ -17,7 +21,7 @@ pub enum SqlParam {
 }
 
 impl SqlParam {
-    /// Render this parameter as a safe DuckDB SQL literal expression.
+    /// Render this parameter as a DuckDB SQL literal expression for `EXECUTE`.
     pub fn to_sql(&self) -> Result<String> {
         match self {
             Self::Null => Ok("NULL".to_owned()),
@@ -28,11 +32,12 @@ impl SqlParam {
                 if f.is_nan() {
                     Ok("CAST('NaN' AS DOUBLE)".to_owned())
                 } else if f.is_infinite() {
-                    if f.is_sign_positive() {
-                        Ok("CAST('Infinity' AS DOUBLE)".to_owned())
+                    Ok(if f.is_sign_positive() {
+                        "CAST('Infinity' AS DOUBLE)"
                     } else {
-                        Ok("CAST('-Infinity' AS DOUBLE)".to_owned())
+                        "CAST('-Infinity' AS DOUBLE)"
                     }
+                    .to_owned())
                 } else {
                     Ok(f.to_string())
                 }
@@ -59,6 +64,29 @@ fn reject_nul(s: &str, label: &str) -> Result<()> {
         bail!("{label} must not contain NUL bytes");
     }
     Ok(())
+}
+
+/// Build DuckDB-native `PREPARE`, `EXECUTE`, and `DEALLOCATE` statements so DuckDB's
+/// own SQL parser binds `$1`, `$2`, ... without any client-side SQL parsing.
+pub(crate) fn build_prepared_statements(
+    sql: &str,
+    params: &[SqlParam],
+) -> Result<(String, String, String)> {
+    let body = sql.trim().trim_end_matches(';');
+    if body.is_empty() {
+        bail!("SQL statement must not be empty");
+    }
+    let args = params
+        .iter()
+        .map(SqlParam::to_sql)
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    let id = PREPARE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stmt_name = format!("__objclient_p_{id}");
+    let prepare_sql = format!("PREPARE {stmt_name} AS {body};");
+    let execute_sql = format!("EXECUTE {stmt_name}({args});");
+    let dealloc_sql = format!("DEALLOCATE {stmt_name};");
+    Ok((prepare_sql, execute_sql, dealloc_sql))
 }
 
 impl From<bool> for SqlParam {
@@ -145,179 +173,26 @@ macro_rules! params {
     };
 }
 
-/// Render positional `$1`, `$2`, ... placeholders in `sql` using `params`.
-///
-/// Placeholders inside single-quoted string literals (`'...'`), double-quoted
-/// identifiers (`"..."`), dollar-quoted strings (`$$...$$`), line comments
-/// (`-- ...`), and block comments (`/* ... */`) are left untouched.
-pub fn render_sql_with_params(sql: &str, params: &[SqlParam]) -> Result<String> {
-    let rendered_params: Vec<String> = params
-        .iter()
-        .map(SqlParam::to_sql)
-        .collect::<Result<Vec<_>>>()?;
-
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(sql.len() + params.len() * 16);
-    let mut i = 0;
-
-    while i < len {
-        match bytes[i] {
-            // Single-quoted string literal ('...''...')
-            b'\'' => {
-                let start = i;
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'\'' {
-                        i += 1;
-                        if i < len && bytes[i] == b'\'' {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push_str(&sql[start..i]);
-            }
-            // Double-quoted identifier ("...""...")
-            b'"' => {
-                let start = i;
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        if i < len && bytes[i] == b'"' {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push_str(&sql[start..i]);
-            }
-            // Line comment (-- ...\n)
-            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
-                let start = i;
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                out.push_str(&sql[start..i]);
-            }
-            // Block comment (/* ... */)
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                let start = i;
-                i += 2;
-                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                if i + 1 < len {
-                    i += 2;
-                } else {
-                    i = len;
-                }
-                out.push_str(&sql[start..i]);
-            }
-            // Dollar-quoted string ($$...$$)
-            b'$' if i + 1 < len && bytes[i + 1] == b'$' => {
-                let start = i;
-                i += 2;
-                while i + 1 < len && !(bytes[i] == b'$' && bytes[i + 1] == b'$') {
-                    i += 1;
-                }
-                if i + 1 < len {
-                    i += 2;
-                } else {
-                    i = len;
-                }
-                out.push_str(&sql[start..i]);
-            }
-            // Positional placeholder ($1, $2, ...)
-            b'$' if i + 1 < len && bytes[i + 1].is_ascii_digit() => {
-                let digit_start = i + 1;
-                let mut digit_end = digit_start;
-                while digit_end < len && bytes[digit_end].is_ascii_digit() {
-                    digit_end += 1;
-                }
-                // Do not match identifiers like `$1foo`
-                if digit_end < len
-                    && (bytes[digit_end].is_ascii_alphanumeric() || bytes[digit_end] == b'_')
-                {
-                    out.push_str(&sql[i..digit_end]);
-                    i = digit_end;
-                    continue;
-                }
-                let idx: usize = sql[digit_start..digit_end].parse()?;
-                if idx == 0 || idx > rendered_params.len() {
-                    bail!(
-                        "SQL parameter placeholder ${idx} is out of range (provided {} parameter(s))",
-                        rendered_params.len()
-                    );
-                }
-                out.push_str(&rendered_params[idx - 1]);
-                i = digit_end;
-            }
-            _ => {
-                // Advance one UTF-8 char safely.
-                let ch = sql[i..].chars().next().expect("non-empty slice");
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn renders_typed_params_and_escapes_quotes() {
-        let p = params![
-            "o'hara; DROP TABLE t; --",
-            42_i64,
-            None::<&str>,
-            true,
-            serde_json::json!({"k": "v'1"}),
-        ];
-        let sql = render_sql_with_params("INSERT INTO t VALUES ($1, $2, $3, $4, $5);", &p)
-            .expect("render");
+    fn renders_typed_param_literals() {
+        assert_eq!(SqlParam::from("o'hara").to_sql().unwrap(), "'o''hara'");
+        assert_eq!(SqlParam::from(42_i64).to_sql().unwrap(), "42");
+        assert_eq!(SqlParam::from(None::<&str>).to_sql().unwrap(), "NULL");
+        assert_eq!(SqlParam::from(true).to_sql().unwrap(), "TRUE");
         assert_eq!(
-            sql,
-            "INSERT INTO t VALUES ('o''hara; DROP TABLE t; --', 42, NULL, TRUE, CAST('{\"k\":\"v''1\"}' AS JSON));"
+            SqlParam::from(serde_json::json!({"k": "v'1"}))
+                .to_sql()
+                .unwrap(),
+            "CAST('{\"k\":\"v''1\"}' AS JSON)"
         );
-    }
-
-    #[test]
-    fn ignores_placeholders_inside_strings_and_comments() {
-        let p = params!["ok"];
-        let sql = render_sql_with_params(
-            "SELECT '$1', \"$1\", $$ $1 $$, $1 -- $2\n/* $2 */ FROM t WHERE id = $1;",
-            &p,
-        )
-        .expect("render");
-        assert_eq!(
-            sql,
-            "SELECT '$1', \"$1\", $$ $1 $$, 'ok' -- $2\n/* $2 */ FROM t WHERE id = 'ok';"
-        );
-    }
-
-    #[test]
-    fn rejects_out_of_range_and_zero_placeholder() {
-        let p = params![1_i64];
-        assert!(render_sql_with_params("SELECT $0;", &p).is_err());
-        assert!(render_sql_with_params("SELECT $2;", &p).is_err());
     }
 
     #[test]
     fn rejects_nul_bytes_in_text_param() {
-        let p = params!["bad\0str"];
-        assert!(render_sql_with_params("SELECT $1;", &p).is_err());
+        assert!(SqlParam::from("bad\0str").to_sql().is_err());
     }
 }
