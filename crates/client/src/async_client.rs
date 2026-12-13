@@ -10,6 +10,17 @@ use crate::client::QuackClient;
 use crate::config::ClientConfig;
 use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
 
+/// Controls when [`AsyncQuackClient`] establishes initial connections to `duckdb-objserver`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionMode {
+    /// Establish one session during `connect_with_pool` so connectivity, auth, and
+    /// DuckDB version compatibility fail fast (default).
+    #[default]
+    Eager,
+    /// Defer establishing sessions until the first query or operation is executed.
+    Lazy,
+}
+
 /// Pool configuration for [`AsyncQuackClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuackPoolConfig {
@@ -17,9 +28,9 @@ pub struct QuackPoolConfig {
     pub max_size: usize,
     /// Optional timeout while waiting for a free session slot in the pool (default: `None`).
     pub acquire_timeout: Option<Duration>,
-    /// When `true` (default), `AsyncQuackClient::connect_with_pool` eagerly establishes one
-    /// session up front so connectivity, auth, and DuckDB version compatibility fail fast.
-    pub eager_connect: bool,
+    /// Controls whether initial session creation happens eagerly on connect or lazily on first use
+    /// (default: [`ConnectionMode::Eager`]).
+    pub connection_mode: ConnectionMode,
 }
 
 impl Default for QuackPoolConfig {
@@ -27,7 +38,7 @@ impl Default for QuackPoolConfig {
         Self {
             max_size: 4,
             acquire_timeout: None,
-            eager_connect: true,
+            connection_mode: ConnectionMode::Eager,
         }
     }
 }
@@ -43,8 +54,8 @@ impl QuackPoolConfig {
         self
     }
 
-    pub fn with_eager_connect(mut self, eager: bool) -> Self {
-        self.eager_connect = eager;
+    pub fn with_connection_mode(mut self, mode: ConnectionMode) -> Self {
+        self.connection_mode = mode;
         self
     }
 
@@ -93,7 +104,7 @@ impl AsyncQuackClient {
         pool_config.validate()?;
 
         let mut initial_idle = Vec::with_capacity(pool_config.max_size);
-        if pool_config.eager_connect {
+        if pool_config.connection_mode == ConnectionMode::Eager {
             let connect_cfg = config.clone();
             let client = tokio::task::spawn_blocking(move || QuackClient::connect(&connect_cfg))
                 .await
@@ -304,10 +315,10 @@ mod tests {
         let cfg = QuackPoolConfig::default()
             .with_max_size(8)
             .with_acquire_timeout(Duration::from_secs(5))
-            .with_eager_connect(false);
+            .with_connection_mode(ConnectionMode::Lazy);
         assert_eq!(cfg.max_size, 8);
         assert_eq!(cfg.acquire_timeout, Some(Duration::from_secs(5)));
-        assert!(!cfg.eager_connect);
+        assert_eq!(cfg.connection_mode, ConnectionMode::Lazy);
         assert!(cfg.validate().is_ok());
     }
 }
