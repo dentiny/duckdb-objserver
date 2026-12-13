@@ -10,6 +10,7 @@ use duckdb_objclient::{
 use duckdb_objserver::config::ServerConfig;
 use duckdb_objserver::runner::ObjServer;
 use duckdb_util::{ObjectFsBackend, ObjectStorageMount, QuackAttachConfig, QuackServeConfig};
+use serde::Deserialize;
 use tempfile::TempDir;
 use tracing::Level;
 
@@ -212,14 +213,28 @@ async fn async_quack_client_pool_concurrency_and_close() {
     assert!(client.idle_count() >= 1);
     assert!(client.idle_count() <= 3);
 
-    let rows = client
-        .query_json("SELECT COUNT(*) AS cnt FROM objdb.main.async_items;")
+    #[derive(Deserialize)]
+    struct CountRow {
+        cnt: i64,
+    }
+
+    let rows: Vec<CountRow> = client
+        .query_as("SELECT COUNT(*) AS cnt FROM objdb.main.async_items;")
         .await
-        .expect("count async_items");
-    assert_eq!(
-        rows[0]["cnt"].as_i64(),
-        Some((TASKS * ROWS_PER_TASK) as i64)
-    );
+        .expect("query_as async_items");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cnt, (TASKS * ROWS_PER_TASK) as i64);
+
+    // Type mismatch surfaces a clear deserialization error.
+    #[derive(Deserialize)]
+    struct WrongRow {
+        #[allow(dead_code)]
+        missing_col: String,
+    }
+    assert!(client
+        .query_as::<WrongRow>("SELECT COUNT(*) AS cnt FROM objdb.main.async_items;")
+        .await
+        .is_err());
 
     // Graceful close drains idle sessions and rejects subsequent calls.
     client.close().await.expect("close pool");

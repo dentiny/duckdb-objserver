@@ -3,6 +3,7 @@ use duckdb_cli_wrapper::{
     ensure_version_compatible, query_duckdb_version, DuckdbSession, DuckdbVersion,
 };
 use duckdb_util::QuackAttachConfig;
+use serde::de::DeserializeOwned;
 
 use crate::config::ClientConfig;
 use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
@@ -79,6 +80,22 @@ impl QuackClient {
         self.session
             .query_json(sql)
             .context("failed to execute JSON query")
+    }
+
+    /// Execute a SQL query and deserialize each returned row into `T`.
+    pub fn query_as<T: DeserializeOwned>(&mut self, sql: &str) -> Result<Vec<T>> {
+        let rows = self.query_json(sql)?;
+        rows.into_iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                serde_json::from_value(row).with_context(|| {
+                    format!(
+                        "failed to deserialize row {idx} into {}",
+                        std::any::type_name::<T>()
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Execute a SQL query and return the raw JSON stdout payload.
