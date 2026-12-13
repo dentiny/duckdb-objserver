@@ -48,6 +48,10 @@ pub struct SchemaEvolveArgs {
     #[arg(long)]
     pub table: String,
 
+    /// Optional target catalog/database name (e.g. `objdb`).
+    #[arg(long)]
+    pub catalog: Option<String>,
+
     /// Optional target schema name (defaults to DuckDB's `main`).
     #[arg(long)]
     pub schema: Option<String>,
@@ -85,6 +89,7 @@ impl SchemaEvolveArgs {
             resolve_sql_input("rollback", self.rollback_sql, self.rollback_file.as_deref())?;
         Ok(SchemaEvolveRequest {
             target_table: self.table,
+            catalog_name: self.catalog,
             schema_name: self.schema,
             roll_forward_sql,
             rollback_sql,
@@ -100,6 +105,10 @@ pub struct SchemaRollbackArgs {
     #[arg(long)]
     pub table: String,
 
+    /// Optional target catalog/database name (e.g. `objdb`).
+    #[arg(long)]
+    pub catalog: Option<String>,
+
     /// Optional target schema name (defaults to DuckDB's `main`).
     #[arg(long)]
     pub schema: Option<String>,
@@ -114,6 +123,7 @@ impl SchemaRollbackArgs {
     pub fn into_request(self) -> SchemaRollbackRequest {
         SchemaRollbackRequest {
             target_table: self.table,
+            catalog_name: self.catalog,
             schema_name: self.schema,
             steps: self.steps,
         }
