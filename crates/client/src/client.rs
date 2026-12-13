@@ -6,6 +6,7 @@ use duckdb_util::QuackAttachConfig;
 use serde::de::DeserializeOwned;
 
 use crate::config::ClientConfig;
+use crate::params::{render_sql_with_params, SqlParam};
 use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
 
 /// A managed client connection to a `duckdb-objserver` instance over the `quack` protocol.
@@ -75,11 +76,27 @@ impl QuackClient {
         self.session.execute(sql).context("failed to execute SQL")
     }
 
+    /// Render `$1`, `$2`, ... placeholders with `params` and execute the SQL statement(s).
+    pub fn execute_params(&mut self, sql: &str, params: &[SqlParam]) -> Result<()> {
+        let rendered = render_sql_with_params(sql, params)?;
+        self.execute(&rendered)
+    }
+
     /// Execute a SQL query and parse the returned JSON rows.
     pub fn query_json(&mut self, sql: &str) -> Result<Vec<serde_json::Value>> {
         self.session
             .query_json(sql)
             .context("failed to execute JSON query")
+    }
+
+    /// Render `$1`, `$2`, ... placeholders with `params` and return the parsed JSON rows.
+    pub fn query_json_params(
+        &mut self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<Vec<serde_json::Value>> {
+        let rendered = render_sql_with_params(sql, params)?;
+        self.query_json(&rendered)
     }
 
     /// Execute a SQL query and deserialize each returned row into `T`.
@@ -96,6 +113,16 @@ impl QuackClient {
                 })
             })
             .collect()
+    }
+
+    /// Render `$1`, `$2`, ... placeholders with `params` and deserialize each returned row into `T`.
+    pub fn query_as_params<T: DeserializeOwned>(
+        &mut self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<Vec<T>> {
+        let rendered = render_sql_with_params(sql, params)?;
+        self.query_as(&rendered)
     }
 
     /// Execute a SQL query and return the raw JSON stdout payload.

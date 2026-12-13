@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 
 use crate::client::QuackClient;
 use crate::config::ClientConfig;
+use crate::params::SqlParam;
 use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
 
 /// Controls when [`AsyncQuackClient`] establishes initial connections to `duckdb-objserver`.
@@ -202,10 +203,32 @@ impl AsyncQuackClient {
         self.with_client(move |client| client.execute(&sql)).await
     }
 
+    /// Render `$1`, `$2`, ... placeholders with `params` and execute the SQL statement(s).
+    pub async fn execute_params(
+        &self,
+        sql: impl Into<String>,
+        params: Vec<SqlParam>,
+    ) -> Result<()> {
+        let sql = sql.into();
+        self.with_client(move |client| client.execute_params(&sql, &params))
+            .await
+    }
+
     /// Execute a SQL query and parse the returned JSON rows.
     pub async fn query_json(&self, sql: impl Into<String>) -> Result<Vec<serde_json::Value>> {
         let sql = sql.into();
         self.with_client(move |client| client.query_json(&sql))
+            .await
+    }
+
+    /// Render `$1`, `$2`, ... placeholders with `params` and return the parsed JSON rows.
+    pub async fn query_json_params(
+        &self,
+        sql: impl Into<String>,
+        params: Vec<SqlParam>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let sql = sql.into();
+        self.with_client(move |client| client.query_json_params(&sql, &params))
             .await
     }
 
@@ -216,6 +239,20 @@ impl AsyncQuackClient {
     {
         let sql = sql.into();
         self.with_client(move |client| client.query_as::<T>(&sql))
+            .await
+    }
+
+    /// Render `$1`, `$2`, ... placeholders with `params` and deserialize each returned row into `T`.
+    pub async fn query_as_params<T>(
+        &self,
+        sql: impl Into<String>,
+        params: Vec<SqlParam>,
+    ) -> Result<Vec<T>>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let sql = sql.into();
+        self.with_client(move |client| client.query_as_params::<T>(&sql, &params))
             .await
     }
 
