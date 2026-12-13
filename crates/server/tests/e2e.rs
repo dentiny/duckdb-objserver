@@ -4,7 +4,7 @@ use std::thread;
 
 use duckdb_cli_wrapper::DuckdbSessionConfig;
 use duckdb_objclient::{
-    AsyncQuackClient, ClientConfig, QuackClient, QuackPoolConfig, SchemaEvolveRequest,
+    params, AsyncQuackClient, ClientConfig, QuackClient, QuackPoolConfig, SchemaEvolveRequest,
     SchemaRollbackRequest,
 };
 use duckdb_objserver::config::ServerConfig;
@@ -235,6 +235,38 @@ async fn async_quack_client_pool_concurrency_and_close() {
         .query_as::<WrongRow>("SELECT COUNT(*) AS cnt FROM objdb.main.async_items;")
         .await
         .is_err());
+
+    // Parameterized queries safely handle quotes, SQL-injection strings, and NULLs.
+    client
+        .execute("CREATE TABLE objdb.main.notes (id INTEGER, body VARCHAR, meta VARCHAR);")
+        .await
+        .expect("create notes table");
+    let tricky = "o'hara'); DROP TABLE objdb.main.notes; --";
+    client
+        .execute_params(
+            "INSERT INTO objdb.main.notes VALUES ($1, $2, $3);",
+            params![1_i64, tricky, None::<&str>],
+        )
+        .await
+        .expect("execute_params insert");
+
+    #[derive(Deserialize)]
+    struct NoteRow {
+        id: i64,
+        body: String,
+        meta: Option<String>,
+    }
+    let notes: Vec<NoteRow> = client
+        .query_as_params(
+            "SELECT id, body, meta FROM objdb.main.notes WHERE body = $1;",
+            params![tricky],
+        )
+        .await
+        .expect("query_as_params");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].id, 1);
+    assert_eq!(notes[0].body, tricky);
+    assert_eq!(notes[0].meta, None);
 
     // Graceful close drains idle sessions and rejects subsequent calls.
     client.close().await.expect("close pool");

@@ -6,6 +6,7 @@ use duckdb_util::QuackAttachConfig;
 use serde::de::DeserializeOwned;
 
 use crate::config::ClientConfig;
+use crate::params::{build_prepared_statements, SqlParam};
 use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
 
 /// A managed client connection to a `duckdb-objserver` instance over the `quack` protocol.
@@ -75,11 +76,33 @@ impl QuackClient {
         self.session.execute(sql).context("failed to execute SQL")
     }
 
+    /// Bind `$1`, `$2`, ... placeholders via DuckDB `PREPARE`/`EXECUTE` and execute the statement.
+    pub fn execute_params(&mut self, sql: &str, params: &[SqlParam]) -> Result<()> {
+        let (prepare_sql, execute_sql, dealloc_sql) = build_prepared_statements(sql, params)?;
+        self.execute(&prepare_sql)?;
+        let res = self.execute(&execute_sql);
+        let _ = self.session.execute(&dealloc_sql);
+        res
+    }
+
     /// Execute a SQL query and parse the returned JSON rows.
     pub fn query_json(&mut self, sql: &str) -> Result<Vec<serde_json::Value>> {
         self.session
             .query_json(sql)
             .context("failed to execute JSON query")
+    }
+
+    /// Bind `$1`, `$2`, ... placeholders via DuckDB `PREPARE`/`EXECUTE` and return parsed JSON rows.
+    pub fn query_json_params(
+        &mut self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<Vec<serde_json::Value>> {
+        let (prepare_sql, execute_sql, dealloc_sql) = build_prepared_statements(sql, params)?;
+        self.execute(&prepare_sql)?;
+        let res = self.query_json(&execute_sql);
+        let _ = self.session.execute(&dealloc_sql);
+        res
     }
 
     /// Execute a SQL query and deserialize each returned row into `T`.
@@ -96,6 +119,19 @@ impl QuackClient {
                 })
             })
             .collect()
+    }
+
+    /// Bind `$1`, `$2`, ... placeholders via DuckDB `PREPARE`/`EXECUTE` and deserialize rows into `T`.
+    pub fn query_as_params<T: DeserializeOwned>(
+        &mut self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<Vec<T>> {
+        let (prepare_sql, execute_sql, dealloc_sql) = build_prepared_statements(sql, params)?;
+        self.execute(&prepare_sql)?;
+        let res = self.query_as(&execute_sql);
+        let _ = self.session.execute(&dealloc_sql);
+        res
     }
 
     /// Execute a SQL query and return the raw JSON stdout payload.
