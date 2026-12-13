@@ -83,6 +83,7 @@ fn server_client_e2e_concurrency_schema_and_restart_persistence() {
 
     let v1 = SchemaEvolveRequest {
         target_table: "schema_demo".to_owned(),
+        catalog_name: None,
         schema_name: None,
         roll_forward_sql: "CREATE TABLE schema_demo (id INTEGER);".to_owned(),
         rollback_sql: "DROP TABLE schema_demo;".to_owned(),
@@ -93,6 +94,7 @@ fn server_client_e2e_concurrency_schema_and_restart_persistence() {
 
     let v2 = SchemaEvolveRequest {
         target_table: "schema_demo".to_owned(),
+        catalog_name: None,
         schema_name: None,
         roll_forward_sql: "ALTER TABLE schema_demo ADD COLUMN note VARCHAR;".to_owned(),
         rollback_sql: "ALTER TABLE schema_demo DROP COLUMN note;".to_owned(),
@@ -103,6 +105,7 @@ fn server_client_e2e_concurrency_schema_and_restart_persistence() {
 
     let rb = SchemaRollbackRequest {
         target_table: "schema_demo".to_owned(),
+        catalog_name: None,
         schema_name: None,
         steps: Some(1),
     };
