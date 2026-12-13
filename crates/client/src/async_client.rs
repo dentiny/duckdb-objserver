@@ -267,6 +267,17 @@ impl AsyncQuackClient {
         self.with_client(QuackClient::ping).await
     }
 
+    /// Check out a single pinned session from the pool and run `op` inside a DuckDB
+    /// transaction (`BEGIN TRANSACTION` ... `COMMIT`, rolling back automatically on error).
+    pub async fn with_transaction<T, F>(&self, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut QuackClient) -> Result<T> + Send + 'static,
+    {
+        self.with_client(move |client| client.with_transaction(op))
+            .await
+    }
+
     /// Apply a versioned schema evolution using the `duck_schema` extension.
     pub async fn schema_evolve(&self, req: SchemaEvolveRequest) -> Result<Vec<serde_json::Value>> {
         self.with_client(move |client| client.schema_evolve(&req))
