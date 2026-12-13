@@ -140,6 +140,7 @@ dependencies = [
  "duckdb-cli-wrapper",
  "duckdb-util",
  "serde_json",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

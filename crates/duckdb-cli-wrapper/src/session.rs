@@ -323,6 +323,20 @@ impl DuckdbSession {
         Ok(status)
     }
 
+    /// Return `true` if the underlying `duckdb` child process is still running.
+    pub fn is_alive(&mut self) -> bool {
+        if self.closed {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                self.closed = true;
+                false
+            }
+        }
+    }
+
     /// Gracefully exit the `duckdb` CLI session and wait for the subprocess to terminate.
     pub fn shutdown(mut self) -> Result<()> {
         if self.closed {

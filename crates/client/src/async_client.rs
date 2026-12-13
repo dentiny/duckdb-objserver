@@ -1,0 +1,324 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use duckdb_cli_wrapper::Error as CliError;
+use tokio::sync::Semaphore;
+
+use crate::client::QuackClient;
+use crate::config::ClientConfig;
+use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
+
+/// Controls when [`AsyncQuackClient`] establishes initial connections to `duckdb-objserver`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionMode {
+    /// Establish one session during `connect_with_pool` so connectivity, auth, and
+    /// DuckDB version compatibility fail fast (default).
+    #[default]
+    Eager,
+    /// Defer establishing sessions until the first query or operation is executed.
+    Lazy,
+}
+
+/// Pool configuration for [`AsyncQuackClient`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuackPoolConfig {
+    /// Maximum number of concurrent `QuackClient` sessions maintained by the pool (default: `4`).
+    pub max_size: usize,
+    /// Optional timeout while waiting for a free session slot in the pool (default: `None`).
+    pub acquire_timeout: Option<Duration>,
+    /// Controls whether initial session creation happens eagerly on connect or lazily on first use
+    /// (default: [`ConnectionMode::Eager`]).
+    pub connection_mode: ConnectionMode,
+}
+
+impl Default for QuackPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_size: 4,
+            acquire_timeout: None,
+            connection_mode: ConnectionMode::Eager,
+        }
+    }
+}
+
+impl QuackPoolConfig {
+    pub fn with_max_size(mut self, max_size: usize) -> Self {
+        self.max_size = max_size;
+        self
+    }
+
+    pub fn with_acquire_timeout(mut self, timeout: Duration) -> Self {
+        self.acquire_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_connection_mode(mut self, mode: ConnectionMode) -> Self {
+        self.connection_mode = mode;
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.max_size == 0 {
+            bail!("QuackPoolConfig::max_size must be >= 1");
+        }
+        Ok(())
+    }
+}
+
+struct PoolInner {
+    client_config: ClientConfig,
+    pool_config: QuackPoolConfig,
+    permits: Arc<Semaphore>,
+    idle: StdMutex<Vec<QuackClient>>,
+    closed: AtomicBool,
+}
+
+/// Tokio-friendly pooled client for `duckdb-objserver`.
+///
+/// Wraps a bounded pool of synchronous [`QuackClient`] subprocess sessions, dispatching
+/// blocking CLI I/O onto Tokio's blocking thread pool so concurrent async tasks do not
+/// serialize on a single mutex or starve the async runtime.
+///
+/// Dead local `duckdb` subprocess sessions are automatically evicted from the pool so
+/// subsequent checkouts spawn a fresh session cleanly, without blindly retrying
+/// potentially non-idempotent SQL statements.
+#[derive(Clone)]
+pub struct AsyncQuackClient {
+    inner: Arc<PoolInner>,
+}
+
+impl AsyncQuackClient {
+    /// Create a pooled async client with default [`QuackPoolConfig`] (`max_size = 4`,
+    /// eager initial connectivity check).
+    pub async fn connect(config: ClientConfig) -> Result<Self> {
+        Self::connect_with_pool(config, QuackPoolConfig::default()).await
+    }
+
+    /// Create a pooled async client with explicit [`QuackPoolConfig`].
+    pub async fn connect_with_pool(
+        config: ClientConfig,
+        pool_config: QuackPoolConfig,
+    ) -> Result<Self> {
+        pool_config.validate()?;
+
+        let mut initial_idle = Vec::with_capacity(pool_config.max_size);
+        if pool_config.connection_mode == ConnectionMode::Eager {
+            let connect_cfg = config.clone();
+            let client = tokio::task::spawn_blocking(move || QuackClient::connect(&connect_cfg))
+                .await
+                .context("quack connect task panicked")??;
+            initial_idle.push(client);
+        }
+
+        let permits = Arc::new(Semaphore::new(pool_config.max_size));
+        Ok(Self {
+            inner: Arc::new(PoolInner {
+                client_config: config,
+                pool_config,
+                permits,
+                idle: StdMutex::new(initial_idle),
+                closed: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// Return the pool configuration.
+    pub fn pool_config(&self) -> &QuackPoolConfig {
+        &self.inner.pool_config
+    }
+
+    /// Return the number of warm idle sessions currently sitting in the pool.
+    pub fn idle_count(&self) -> usize {
+        self.inner.idle.lock().map(|guard| guard.len()).unwrap_or(0)
+    }
+
+    /// Check out a [`QuackClient`] from the pool and run a blocking operation on Tokio's
+    /// blocking thread pool.
+    pub async fn with_client<T, F>(&self, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut QuackClient) -> Result<T> + Send + 'static,
+    {
+        if self.inner.closed.load(Ordering::Acquire) {
+            bail!("AsyncQuackClient pool is closed");
+        }
+
+        let permit = match self.inner.pool_config.acquire_timeout {
+            Some(timeout) => tokio::time::timeout(
+                timeout,
+                Arc::clone(&self.inner.permits).acquire_owned(),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "timed out after {timeout:?} waiting for an available QuackClient session (max_size={})",
+                    self.inner.pool_config.max_size
+                )
+            })?
+            .context("AsyncQuackClient pool is closed")?,
+            None => Arc::clone(&self.inner.permits)
+                .acquire_owned()
+                .await
+                .context("AsyncQuackClient pool is closed")?,
+        };
+
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+
+            if inner.closed.load(Ordering::Acquire) {
+                bail!("AsyncQuackClient pool is closed");
+            }
+
+            let mut client = take_healthy_or_connect(&inner)?;
+            let result = op(&mut client);
+
+            let keep_alive = match &result {
+                Ok(_) => client.is_alive(),
+                Err(err) => client.is_alive() && !is_session_fatal_error(err),
+            };
+
+            if keep_alive && !inner.closed.load(Ordering::Acquire) {
+                if let Ok(mut guard) = inner.idle.lock() {
+                    guard.push(client);
+                }
+            } else {
+                tracing::debug!("evicting unhealthy or closed QuackClient session from pool");
+                let _ = client.close();
+            }
+
+            result
+        })
+        .await
+        .context("quack worker task panicked")?
+    }
+
+    /// Execute one or more SQL statements and discard any returned rows.
+    pub async fn execute(&self, sql: impl Into<String>) -> Result<()> {
+        let sql = sql.into();
+        self.with_client(move |client| client.execute(&sql)).await
+    }
+
+    /// Execute a SQL query and parse the returned JSON rows.
+    pub async fn query_json(&self, sql: impl Into<String>) -> Result<Vec<serde_json::Value>> {
+        let sql = sql.into();
+        self.with_client(move |client| client.query_json(&sql))
+            .await
+    }
+
+    /// Execute a SQL query and return the raw JSON stdout payload.
+    pub async fn query_raw(&self, sql: impl Into<String>) -> Result<String> {
+        let sql = sql.into();
+        self.with_client(move |client| client.query_raw(&sql)).await
+    }
+
+    /// Run a lightweight connectivity check (`SELECT 1 AS ok`).
+    pub async fn ping(&self) -> Result<()> {
+        self.with_client(QuackClient::ping).await
+    }
+
+    /// Apply a versioned schema evolution using the `duck_schema` extension.
+    pub async fn schema_evolve(&self, req: SchemaEvolveRequest) -> Result<Vec<serde_json::Value>> {
+        self.with_client(move |client| client.schema_evolve(&req))
+            .await
+    }
+
+    /// Roll back one or more schema versions using the `duck_schema` extension.
+    pub async fn schema_rollback(
+        &self,
+        req: SchemaRollbackRequest,
+    ) -> Result<Vec<serde_json::Value>> {
+        self.with_client(move |client| client.schema_rollback(&req))
+            .await
+    }
+
+    /// Close the pool, reject new checkouts, and gracefully shut down all idle sessions.
+    pub async fn close(&self) -> Result<()> {
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.permits.close();
+
+        let drained = {
+            let mut guard = self
+                .inner
+                .idle
+                .lock()
+                .map_err(|_| anyhow::anyhow!("AsyncQuackClient idle mutex poisoned"))?;
+            std::mem::take(&mut *guard)
+        };
+
+        tokio::task::spawn_blocking(move || {
+            let mut first_err = None;
+            for client in drained {
+                if let Err(err) = client.close() {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(())
+        })
+        .await
+        .context("quack close task panicked")?
+    }
+}
+
+fn take_healthy_or_connect(inner: &PoolInner) -> Result<QuackClient> {
+    loop {
+        let maybe_client = inner
+            .idle
+            .lock()
+            .map_err(|_| anyhow::anyhow!("AsyncQuackClient idle mutex poisoned"))?
+            .pop();
+
+        match maybe_client {
+            Some(mut client) => {
+                if client.is_alive() {
+                    return Ok(client);
+                }
+                tracing::debug!("dropping exited idle QuackClient session before reuse");
+                drop(client);
+            }
+            None => return QuackClient::connect(&inner.client_config),
+        }
+    }
+}
+
+fn is_session_fatal_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(cli_err) = cause.downcast_ref::<CliError>() {
+            return matches!(
+                cli_err,
+                CliError::ProcessExited { .. } | CliError::Closed(_) | CliError::Io(_)
+            );
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_config_rejects_zero_max_size() {
+        let cfg = QuackPoolConfig::default().with_max_size(0);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn pool_config_builders() {
+        let cfg = QuackPoolConfig::default()
+            .with_max_size(8)
+            .with_acquire_timeout(Duration::from_secs(5))
+            .with_connection_mode(ConnectionMode::Lazy);
+        assert_eq!(cfg.max_size, 8);
+        assert_eq!(cfg.acquire_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(cfg.connection_mode, ConnectionMode::Lazy);
+        assert!(cfg.validate().is_ok());
+    }
+}
