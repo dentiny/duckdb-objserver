@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "0.2.0"
+version = "0.2.1"
 repository = "https://github.com/dentiny/duckdb-objserver"
 homepage = "https://github.com/dentiny/duckdb-objserver"
 readme = "README.md"
@@ -17,8 +17,8 @@ readme = "README.md"
 [workspace.dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-duckdb-cli-wrapper = { version = "0.2.0", path = "crates/duckdb-cli-wrapper" }
-duckdb-objclient = { version = "0.2.0", path = "crates/client" }
+duckdb-cli-wrapper = { version = "0.2.1", path = "crates/duckdb-cli-wrapper" }
+duckdb-objclient = { version = "0.2.1", path = "crates/client" }
 duckdb-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
