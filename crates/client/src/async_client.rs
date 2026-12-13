@@ -256,6 +256,31 @@ impl AsyncQuackClient {
             .await
     }
 
+    /// Execute a SQL query expected to return at most one row, deserialized into `T`.
+    pub async fn query_optional<T>(&self, sql: impl Into<String>) -> Result<Option<T>>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let sql = sql.into();
+        self.with_client(move |client| client.query_optional::<T>(&sql))
+            .await
+    }
+
+    /// Bind `$1`, `$2`, ... placeholders via DuckDB `PREPARE`/`EXECUTE` and return at most
+    /// one row deserialized into `T`.
+    pub async fn query_optional_params<T>(
+        &self,
+        sql: impl Into<String>,
+        params: Vec<SqlParam>,
+    ) -> Result<Option<T>>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let sql = sql.into();
+        self.with_client(move |client| client.query_optional_params::<T>(&sql, &params))
+            .await
+    }
+
     /// Execute a SQL query and return the raw JSON stdout payload.
     pub async fn query_raw(&self, sql: impl Into<String>) -> Result<String> {
         let sql = sql.into();

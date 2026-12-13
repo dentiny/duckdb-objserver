@@ -295,6 +295,30 @@ async fn async_quack_client_pool_concurrency_and_close() {
         .expect("count notes after transactions");
     assert_eq!(note_counts[0].cnt, 3);
 
+    // query_optional / query_optional_params: 1 row -> Some, 0 rows -> None, >1 rows -> Err.
+    let found: Option<NoteRow> = client
+        .query_optional_params(
+            "SELECT id, body, meta FROM objdb.main.notes WHERE id = $1;",
+            params![2_i64],
+        )
+        .await
+        .expect("query_optional_params hit");
+    assert_eq!(found.map(|r| r.body).as_deref(), Some("tx-ok-1"));
+
+    let missing: Option<NoteRow> = client
+        .query_optional_params(
+            "SELECT id, body, meta FROM objdb.main.notes WHERE id = $1;",
+            params![999_i64],
+        )
+        .await
+        .expect("query_optional_params miss");
+    assert!(missing.is_none());
+
+    assert!(client
+        .query_optional::<NoteRow>("SELECT id, body, meta FROM objdb.main.notes;")
+        .await
+        .is_err());
+
     // Graceful close drains idle sessions and rejects subsequent calls.
     client.close().await.expect("close pool");
     assert_eq!(client.idle_count(), 0);

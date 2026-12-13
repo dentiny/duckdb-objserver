@@ -134,6 +134,24 @@ impl QuackClient {
         res
     }
 
+    /// Execute a SQL query expected to return at most one row, deserialized into `T`.
+    ///
+    /// Returns `Ok(None)` for 0 rows, `Ok(Some(row))` for 1 row, and an error if more than
+    /// 1 row is returned.
+    pub fn query_optional<T: DeserializeOwned>(&mut self, sql: &str) -> Result<Option<T>> {
+        single_optional(self.query_as(sql)?)
+    }
+
+    /// Bind `$1`, `$2`, ... placeholders via DuckDB `PREPARE`/`EXECUTE` and return at most
+    /// one row deserialized into `T`.
+    pub fn query_optional_params<T: DeserializeOwned>(
+        &mut self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<Option<T>> {
+        single_optional(self.query_as_params(sql, params)?)
+    }
+
     /// Execute a SQL query and return the raw JSON stdout payload.
     pub fn query_raw(&mut self, sql: &str) -> Result<String> {
         self.session
@@ -212,5 +230,13 @@ impl QuackClient {
         self.session
             .shutdown()
             .context("failed to shut down duckdb client session")
+    }
+}
+
+fn single_optional<T>(mut rows: Vec<T>) -> Result<Option<T>> {
+    match rows.len() {
+        0 => Ok(None),
+        1 => Ok(rows.pop()),
+        n => anyhow::bail!("expected at most 1 row, got {n}"),
     }
 }
