@@ -1,9 +1,11 @@
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use duckdb_cli_wrapper::Error as CliError;
+use duckdb_util::{install_and_load_sql, quote_ident, validate_non_empty, ExtensionSpec};
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
 
@@ -11,6 +13,10 @@ use crate::client::QuackClient;
 use crate::config::ClientConfig;
 use crate::params::SqlParam;
 use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
+
+/// Callback invoked once per newly established (or reconnected) [`QuackClient`] session in an
+/// [`AsyncQuackClient`] pool.
+pub type OnConnectHook = Arc<dyn Fn(&mut QuackClient) -> Result<()> + Send + Sync>;
 
 /// Controls when [`AsyncQuackClient`] establishes initial connections to `duckdb-objserver`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,7 +30,7 @@ pub enum ConnectionMode {
 }
 
 /// Pool configuration for [`AsyncQuackClient`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct QuackPoolConfig {
     /// Maximum number of concurrent `QuackClient` sessions maintained by the pool (default: `4`).
     pub max_size: usize,
@@ -33,6 +39,31 @@ pub struct QuackPoolConfig {
     /// Controls whether initial session creation happens eagerly on connect or lazily on first use
     /// (default: [`ConnectionMode::Eager`]).
     pub connection_mode: ConnectionMode,
+    /// Optional default catalog to select via `USE <catalog>;` on each newly established session
+    /// (default: `None`).
+    pub default_catalog: Option<String>,
+    /// DuckDB extensions to install/load (in order) on each newly established session
+    /// (default: empty).
+    pub extensions: Vec<ExtensionSpec>,
+    /// Optional custom hook invoked once per newly established (or reconnected) [`QuackClient`]
+    /// session, after `default_catalog` and `extensions` have been applied (default: `None`).
+    pub on_connect: Option<OnConnectHook>,
+}
+
+impl fmt::Debug for QuackPoolConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuackPoolConfig")
+            .field("max_size", &self.max_size)
+            .field("acquire_timeout", &self.acquire_timeout)
+            .field("connection_mode", &self.connection_mode)
+            .field("default_catalog", &self.default_catalog)
+            .field("extensions", &self.extensions)
+            .field(
+                "on_connect",
+                &self.on_connect.as_ref().map(|_| "<on_connect hook>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for QuackPoolConfig {
@@ -41,6 +72,9 @@ impl Default for QuackPoolConfig {
             max_size: 4,
             acquire_timeout: None,
             connection_mode: ConnectionMode::Eager,
+            default_catalog: None,
+            extensions: Vec::new(),
+            on_connect: None,
         }
     }
 }
@@ -61,9 +95,43 @@ impl QuackPoolConfig {
         self
     }
 
+    /// Select `catalog` via `USE <catalog>;` whenever the pool opens a new session.
+    pub fn with_default_catalog(mut self, catalog: impl Into<String>) -> Self {
+        self.default_catalog = Some(catalog.into());
+        self
+    }
+
+    /// Append a DuckDB extension to install/load whenever the pool opens a new session.
+    pub fn with_extension(mut self, extension: ExtensionSpec) -> Self {
+        self.extensions.push(extension);
+        self
+    }
+
+    /// Replace the list of DuckDB extensions installed/loaded whenever the pool opens a new session.
+    pub fn with_extensions(mut self, extensions: impl IntoIterator<Item = ExtensionSpec>) -> Self {
+        self.extensions = extensions.into_iter().collect();
+        self
+    }
+
+    /// Register a custom hook invoked once per newly established (or reconnected) [`QuackClient`]
+    /// session, after `default_catalog` and `extensions` have been applied.
+    pub fn with_on_connect<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&mut QuackClient) -> Result<()> + Send + Sync + 'static,
+    {
+        self.on_connect = Some(Arc::new(hook));
+        self
+    }
+
     fn validate(&self) -> Result<()> {
         if self.max_size == 0 {
             bail!("QuackPoolConfig::max_size must be >= 1");
+        }
+        if let Some(catalog) = &self.default_catalog {
+            validate_non_empty(catalog, "default_catalog")?;
+        }
+        for ext in &self.extensions {
+            install_and_load_sql(ext)?;
         }
         Ok(())
     }
@@ -110,9 +178,12 @@ impl AsyncQuackClient {
         let mut initial_idle = Vec::with_capacity(pool_config.max_size);
         if pool_config.connection_mode == ConnectionMode::Eager {
             let connect_cfg = config.clone();
-            let client = tokio::task::spawn_blocking(move || QuackClient::connect(&connect_cfg))
-                .await
-                .context("quack connect task panicked")??;
+            let init_pool_cfg = pool_config.clone();
+            let client = tokio::task::spawn_blocking(move || {
+                connect_and_initialize(&connect_cfg, &init_pool_cfg)
+            })
+            .await
+            .context("quack connect task panicked")??;
             initial_idle.push(client);
         }
 
@@ -192,7 +263,8 @@ impl AsyncQuackClient {
                         );
                         let _ = client.close();
                         drain_idle(&inner);
-                        client = QuackClient::connect(&inner.client_config)?;
+                        client =
+                            connect_and_initialize(&inner.client_config, &inner.pool_config)?;
                     } else {
                         return_or_evict(&inner, client, false);
                         return Err(err);
@@ -240,7 +312,8 @@ impl AsyncQuackClient {
                         );
                         let _ = client.close();
                         drain_idle(&inner);
-                        client = QuackClient::connect(&inner.client_config)?;
+                        client =
+                            connect_and_initialize(&inner.client_config, &inner.pool_config)?;
                         result = op(&mut client);
                     }
                 }
@@ -413,6 +486,40 @@ impl AsyncQuackClient {
     }
 }
 
+fn connect_and_initialize(
+    client_config: &ClientConfig,
+    pool_config: &QuackPoolConfig,
+) -> Result<QuackClient> {
+    let mut client = QuackClient::connect(client_config)?;
+    if let Err(err) = initialize_session(&mut client, pool_config) {
+        let _ = client.close();
+        return Err(err);
+    }
+    Ok(client)
+}
+
+fn initialize_session(client: &mut QuackClient, pool_config: &QuackPoolConfig) -> Result<()> {
+    if let Some(catalog) = &pool_config.default_catalog {
+        validate_non_empty(catalog, "default_catalog")?;
+        client
+            .execute(&format!("USE {};", quote_ident(catalog)))
+            .with_context(|| format!("failed to select default catalog `{catalog}`"))?;
+    }
+
+    for ext in &pool_config.extensions {
+        let sql = install_and_load_sql(ext)?;
+        client
+            .execute(&sql)
+            .with_context(|| format!("failed to install/load DuckDB extension `{}`", ext.name))?;
+    }
+
+    if let Some(hook) = &pool_config.on_connect {
+        hook(client).context("QuackPoolConfig::on_connect hook failed")?;
+    }
+
+    Ok(())
+}
+
 fn take_healthy_or_connect(inner: &PoolInner) -> Result<(QuackClient, bool)> {
     loop {
         let maybe_client = inner
@@ -429,7 +536,12 @@ fn take_healthy_or_connect(inner: &PoolInner) -> Result<(QuackClient, bool)> {
                 tracing::debug!("dropping exited idle QuackClient session before reuse");
                 drop(client);
             }
-            None => return Ok((QuackClient::connect(&inner.client_config)?, false)),
+            None => {
+                return Ok((
+                    connect_and_initialize(&inner.client_config, &inner.pool_config)?,
+                    false,
+                ));
+            }
         }
     }
 }
@@ -505,18 +617,35 @@ mod tests {
         let cfg = QuackPoolConfig::default()
             .with_max_size(8)
             .with_acquire_timeout(Duration::from_secs(5))
-            .with_connection_mode(ConnectionMode::Lazy);
+            .with_connection_mode(ConnectionMode::Lazy)
+            .with_default_catalog("objdb")
+            .with_extension(ExtensionSpec::community("duck_schema"))
+            .with_on_connect(|_| Ok(()));
         assert_eq!(cfg.max_size, 8);
         assert_eq!(cfg.acquire_timeout, Some(Duration::from_secs(5)));
         assert_eq!(cfg.connection_mode, ConnectionMode::Lazy);
+        assert_eq!(cfg.default_catalog.as_deref(), Some("objdb"));
+        assert_eq!(cfg.extensions.len(), 1);
+        assert!(cfg.on_connect.is_some());
         assert!(cfg.validate().is_ok());
+        assert!(format!("{cfg:?}").contains("<on_connect hook>"));
+    }
+
+    #[test]
+    fn pool_config_rejects_empty_default_catalog() {
+        let cfg = QuackPoolConfig::default().with_default_catalog("   ");
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn pool_config_rejects_invalid_extension_name() {
+        let cfg = QuackPoolConfig::default().with_extension(ExtensionSpec::core(""));
+        assert!(cfg.validate().is_err());
     }
 
     #[test]
     fn classifies_remote_quack_session_errors_as_fatal() {
-        let stale = anyhow::Error::new(CliError::sql(
-            "Invalid Input Error: Invalid connection id",
-        ));
+        let stale = anyhow::Error::new(CliError::sql("Invalid Input Error: Invalid connection id"));
         assert!(is_session_fatal_error(&stale));
 
         let reset = anyhow::Error::new(CliError::sql("IO Error: Connection reset by peer"));
