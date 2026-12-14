@@ -390,3 +390,80 @@ async fn async_quack_client_reconnects_after_server_restart() {
 
     client.close().await.expect("close pool");
 }
+
+#[tokio::test]
+async fn async_quack_client_session_init_and_on_connect_hook() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Debug, Deserialize)]
+    struct DbRow {
+        db: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct MarkerRow {
+        v: i64,
+    }
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let objfs_root = tmp.path().join("objfs");
+    let token = "e2e-session-init-token";
+    let port = pick_free_port();
+
+    let server_cfg = build_server_config(port, objfs_root.clone(), token);
+    let server = ObjServer::start(&server_cfg).expect("start ObjServer");
+
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_clone = Arc::clone(&hook_calls);
+
+    let pool_cfg = QuackPoolConfig::default()
+        .with_max_size(1)
+        .with_default_catalog("objdb")
+        .with_on_connect(move |c| {
+            hook_calls_clone.fetch_add(1, Ordering::SeqCst);
+            c.execute("CREATE TEMP TABLE session_marker AS SELECT 42 AS v;")?;
+            Ok(())
+        });
+
+    let client = AsyncQuackClient::connect_with_pool(build_client_config(port, token), pool_cfg)
+        .await
+        .expect("connect AsyncQuackClient with session init");
+
+    // Eager mode initialized exactly one session.
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+
+    // Default catalog is already selected via `USE objdb;`.
+    let db_row: Option<DbRow> = client
+        .query_optional("SELECT current_database() AS db;")
+        .await
+        .expect("query current_database");
+    assert_eq!(db_row.expect("db row").db, "objdb");
+
+    // `on_connect` hook state is present, and reusing the pooled session does not re-run it.
+    let marker: Option<MarkerRow> = client
+        .query_optional("SELECT v FROM temp.main.session_marker;")
+        .await
+        .expect("query temp session_marker");
+    assert_eq!(marker.expect("marker row").v, 42);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+
+    // Restarting the server triggers reconnect + automatic re-run of `default_catalog` and `on_connect`.
+    server.shutdown().expect("shutdown ObjServer");
+    let _restarted = ObjServer::start(&server_cfg).expect("restart ObjServer");
+
+    let db_row_after: Option<DbRow> = client
+        .query_optional("SELECT current_database() AS db;")
+        .await
+        .expect("query current_database after restart");
+    assert_eq!(db_row_after.expect("db row after restart").db, "objdb");
+
+    let marker_after: Option<MarkerRow> = client
+        .query_optional("SELECT v FROM temp.main.session_marker;")
+        .await
+        .expect("query temp session_marker after restart");
+    assert_eq!(marker_after.expect("marker row after restart").v, 42);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+
+    client.close().await.expect("close pool");
+}
