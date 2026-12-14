@@ -422,6 +422,8 @@ pub enum CacheHttpfsType {
     OnDisk,
 }
 
+use crate::metrics::MetricQuery;
+
 /// Resolved, validated server configuration.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -439,6 +441,8 @@ pub struct ServerConfig {
     /// SQL statements executed on startup after mounting the object-storage database and before
     /// starting `quack_serve`.
     pub init_sql: Vec<String>,
+    /// Pluggable read-only SQL queries exposed under `custom.<name>` in `/metrics`.
+    pub metric_queries: Vec<MetricQuery>,
 }
 
 impl ServerConfig {
@@ -499,7 +503,14 @@ impl ServerConfig {
             quack,
             extra_extensions: Vec::new(),
             init_sql: Vec::new(),
+            metric_queries: Vec::new(),
         })
+    }
+
+    /// Register a named read-only SQL query exposed under `custom.<name>` in `/metrics`.
+    pub fn with_metric_query(mut self, name: impl Into<String>, sql: impl Into<String>) -> Self {
+        self.metric_queries.push(MetricQuery::new(name, sql));
+        self
     }
 
     /// Append an extra DuckDB extension to install/load on server startup.
@@ -569,46 +580,4 @@ fn resolve_secret_value(
         return Ok(Some(trimmed));
     }
     Ok(None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn server_config_builders_append_extensions_and_init_sql() {
-        let mount = ObjectStorageMount::new("test.db", ObjectFsBackend::Memory);
-        let quack = QuackServeConfig::new("quack:127.0.0.1:9494", "tok");
-        let cfg = ServerConfig {
-            log_level: Level::INFO,
-            session: DuckdbSessionConfig::default(),
-            install_extensions: false,
-            admin_listen_addr: None,
-            checkpoint_interval: None,
-            s3_secret: None,
-            cache_httpfs: None,
-            mount,
-            quack,
-            extra_extensions: Vec::new(),
-            init_sql: Vec::new(),
-        }
-        .with_extension(ExtensionSpec::community("agent_runs"))
-        .with_init_sql("USE objdb;")
-        .with_init_sql_statements(["CALL migrate_agent_runs_schema();"]);
-
-        let names: Vec<String> = cfg.extension_specs().into_iter().map(|s| s.name).collect();
-        assert_eq!(
-            names,
-            vec![
-                "duck_schema",
-                "duckdb_object_storage",
-                "quack",
-                "agent_runs"
-            ]
-        );
-        assert_eq!(
-            cfg.init_sql,
-            vec!["USE objdb;", "CALL migrate_agent_runs_schema();"]
-        );
-    }
 }

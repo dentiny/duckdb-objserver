@@ -38,6 +38,7 @@ fn build_server_config(port: u16, root: PathBuf, token: &str) -> ServerConfig {
         quack,
         extra_extensions: Vec::new(),
         init_sql: Vec::new(),
+        metric_queries: Vec::new(),
     }
 }
 
@@ -487,7 +488,11 @@ async fn managed_objserver_init_sql_admin_and_graceful_shutdown() {
 
     let mut server_cfg = build_server_config(port, objfs_root.clone(), token)
         .with_init_sql("CREATE TABLE objdb.main.boot_items (id INTEGER);")
-        .with_init_sql("INSERT INTO objdb.main.boot_items VALUES (7);");
+        .with_init_sql("INSERT INTO objdb.main.boot_items VALUES (7);")
+        .with_metric_query(
+            "boot_items_count",
+            "SELECT COUNT(*) AS cnt FROM objdb.main.boot_items;",
+        );
     server_cfg.admin_listen_addr = Some("127.0.0.1:0".parse::<SocketAddr>().unwrap());
 
     let managed = duckdb_objserver::ManagedObjServer::start(server_cfg)
@@ -495,23 +500,64 @@ async fn managed_objserver_init_sql_admin_and_graceful_shutdown() {
         .expect("start ManagedObjServer");
     let admin_addr = managed.admin_addr().expect("admin_addr bound");
 
-    // Verify admin `/healthz` responds 200 OK.
-    let mut stream = tokio::net::TcpStream::connect(admin_addr)
-        .await
-        .expect("connect admin HTTP");
-    stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await
-        .expect("write healthz request");
-    let mut resp = String::new();
-    stream
-        .read_to_string(&mut resp)
-        .await
-        .expect("read healthz response");
+    async fn http_get_json(addr: SocketAddr, path: &str) -> serde_json::Value {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect admin HTTP");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .expect("write HTTP request");
+        let mut resp = String::new();
+        stream
+            .read_to_string(&mut resp)
+            .await
+            .expect("read HTTP response");
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "unexpected HTTP response for {path}: {resp}"
+        );
+        let (_, body) = resp.split_once("\r\n\r\n").expect("HTTP header/body split");
+        serde_json::from_str(body).expect("valid JSON body")
+    }
+
+    // Verify admin `/healthz`, `/metrics` (incl. pluggable `metric_queries`), and `/debug/*`.
+    let health = http_get_json(admin_addr, "/healthz").await;
+    assert_eq!(health["status"], "ok");
+
+    let metrics = http_get_json(admin_addr, "/metrics").await;
+    assert!(metrics["memory"].is_array(), "metrics.memory: {metrics}");
+    let custom_cnt = &metrics["custom"]["boot_items_count"][0]["cnt"];
     assert!(
-        resp.starts_with("HTTP/1.1 200 OK"),
-        "unexpected healthz response: {resp}"
+        custom_cnt == 1 || custom_cnt == "1",
+        "unexpected custom metric: {metrics}"
     );
+
+    let debug_memory = http_get_json(admin_addr, "/debug/memory").await;
+    assert!(debug_memory["memory"].is_array());
+    assert!(debug_memory["temporary_files"].is_array());
+
+    let debug_exts = http_get_json(admin_addr, "/debug/extensions").await;
+    let ext_names: Vec<&str> = debug_exts["extensions"]
+        .as_array()
+        .expect("extensions array")
+        .iter()
+        .filter_map(|e| e["extension_name"].as_str())
+        .collect();
+    assert!(
+        ext_names.contains(&"quack") && ext_names.contains(&"duckdb_object_storage"),
+        "loaded extensions: {ext_names:?}"
+    );
+
+    let debug_dbs = http_get_json(admin_addr, "/debug/databases").await;
+    let db_names: Vec<&str> = debug_dbs["databases"]
+        .as_array()
+        .expect("databases array")
+        .iter()
+        .filter_map(|d| d["database_name"].as_str())
+        .collect();
+    assert!(db_names.contains(&"objdb"), "databases: {db_names:?}");
 
     // Verify `init_sql` already ran before `quack_serve` accepted connections.
     let client = AsyncQuackClient::connect_with_pool(

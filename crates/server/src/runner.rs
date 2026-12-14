@@ -14,6 +14,10 @@ use tokio::task::JoinHandle;
 
 use crate::admin;
 use crate::config::ServerConfig;
+use crate::metrics::{
+    default_metric_queries, MetricQuery, DATABASES_SQL, LOADED_EXTENSIONS_SQL, MEMORY_SQL,
+    TEMPORARY_FILES_SQL,
+};
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -27,6 +31,8 @@ pub struct ObjServer {
     duckdb_version: DuckdbVersion,
     db_alias: String,
     quack_info: QuackServeInfo,
+    builtin_metrics: Vec<MetricQuery>,
+    custom_metrics: Vec<MetricQuery>,
 }
 
 impl ObjServer {
@@ -46,10 +52,11 @@ impl ObjServer {
             "duckdb session started"
         );
 
-        for spec in cfg.extension_specs() {
+        let extension_specs = cfg.extension_specs();
+        for spec in &extension_specs {
             tracing::info!(extension = %spec.name, "loading duckdb extension");
             session
-                .load_extension(&spec)
+                .load_extension(spec)
                 .with_context(|| format!("failed to load extension `{}`", spec.name))?;
         }
 
@@ -108,6 +115,8 @@ impl ObjServer {
             duckdb_version,
             db_alias: cfg.mount.attach_alias.clone(),
             quack_info,
+            builtin_metrics: default_metric_queries(&extension_specs),
+            custom_metrics: cfg.metric_queries.clone(),
         })
     }
 
@@ -146,16 +155,51 @@ impl ObjServer {
         }))
     }
 
-    /// Collect best-effort `duckdb_object_storage` metrics as JSON.
+    /// Collect best-effort built-in and registered custom metric queries as JSON.
     pub fn collect_metrics(&mut self) -> Value {
-        let objfs_cache_stats = self.query_stats("SELECT * FROM duckdb_objfs_cache_stats();");
-        let objfs_io_stats = self.query_stats("SELECT * FROM duckdb_objfs_io_stats();");
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "duckdb_version".to_owned(),
+            Value::String(self.duckdb_version.as_str().to_owned()),
+        );
 
+        let builtin = self.builtin_metrics.clone();
+        for query in builtin {
+            let value = self.query_stats(&query.sql);
+            map.insert(query.name, value);
+        }
+
+        if !self.custom_metrics.is_empty() {
+            let queries = self.custom_metrics.clone();
+            let mut custom = serde_json::Map::with_capacity(queries.len());
+            for query in queries {
+                let value = self.query_stats(&query.sql);
+                custom.insert(query.name, value);
+            }
+            map.insert("custom".to_owned(), Value::Object(custom));
+        }
+
+        Value::Object(map)
+    }
+
+    /// Collect DuckDB memory usage and temporary file statistics as JSON.
+    pub fn collect_memory(&mut self) -> Value {
+        let memory = self.query_stats(MEMORY_SQL);
+        let temporary_files = self.query_stats(TEMPORARY_FILES_SQL);
         json!({
-            "duckdb_version": self.duckdb_version.as_str(),
-            "objfs_cache_stats": objfs_cache_stats,
-            "objfs_io_stats": objfs_io_stats,
+            "memory": memory,
+            "temporary_files": temporary_files,
         })
+    }
+
+    /// Collect loaded DuckDB extensions metadata as JSON.
+    pub fn collect_extensions(&mut self) -> Value {
+        json!({ "extensions": self.query_stats(LOADED_EXTENSIONS_SQL) })
+    }
+
+    /// Collect attached DuckDB databases metadata as JSON.
+    pub fn collect_databases(&mut self) -> Value {
+        json!({ "databases": self.query_stats(DATABASES_SQL) })
     }
 
     /// Run `CHECKPOINT` on the attached object-storage database.
