@@ -422,21 +422,7 @@ pub enum CacheHttpfsType {
     OnDisk,
 }
 
-/// A named read-only SQL query exposed under `custom.<name>` in `/metrics`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MetricQuery {
-    pub name: String,
-    pub sql: String,
-}
-
-impl MetricQuery {
-    pub fn new(name: impl Into<String>, sql: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            sql: sql.into(),
-        }
-    }
-}
+use crate::metrics::MetricQuery;
 
 /// Resolved, validated server configuration.
 #[derive(Debug, Clone)]
