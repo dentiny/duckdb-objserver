@@ -434,6 +434,11 @@ pub struct ServerConfig {
     pub cache_httpfs: Option<CachePolicy>,
     pub mount: ObjectStorageMount,
     pub quack: QuackServeConfig,
+    /// Additional DuckDB extensions to install/load on startup (after built-in server extensions).
+    pub extra_extensions: Vec<ExtensionSpec>,
+    /// SQL statements executed on startup after mounting the object-storage database and before
+    /// starting `quack_serve`.
+    pub init_sql: Vec<String>,
 }
 
 impl ServerConfig {
@@ -492,10 +497,41 @@ impl ServerConfig {
             cache_httpfs,
             mount,
             quack,
+            extra_extensions: Vec::new(),
+            init_sql: Vec::new(),
         })
     }
 
-    /// Ordered list of extensions to load on server startup.
+    /// Append an extra DuckDB extension to install/load on server startup.
+    pub fn with_extension(mut self, extension: ExtensionSpec) -> Self {
+        self.extra_extensions.push(extension);
+        self
+    }
+
+    /// Append multiple extra DuckDB extensions to install/load on server startup.
+    pub fn with_extensions(mut self, extensions: impl IntoIterator<Item = ExtensionSpec>) -> Self {
+        self.extra_extensions.extend(extensions);
+        self
+    }
+
+    /// Append a SQL statement executed on startup after mounting the object-storage database
+    /// and before starting `quack_serve`.
+    pub fn with_init_sql(mut self, sql: impl Into<String>) -> Self {
+        self.init_sql.push(sql.into());
+        self
+    }
+
+    /// Append multiple startup SQL statements executed after mounting the object-storage database
+    /// and before starting `quack_serve`.
+    pub fn with_init_sql_statements(
+        mut self,
+        statements: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.init_sql.extend(statements.into_iter().map(Into::into));
+        self
+    }
+
+    /// Ordered list of extensions to load on server startup (built-ins followed by `extra_extensions`).
     pub fn extension_specs(&self) -> Vec<ExtensionSpec> {
         let mode = if self.install_extensions {
             ExtensionInstallMode::ForceInstall
@@ -503,13 +539,14 @@ impl ServerConfig {
             ExtensionInstallMode::LoadOnly
         };
 
-        let mut specs = Vec::with_capacity(4);
+        let mut specs = Vec::with_capacity(4 + self.extra_extensions.len());
         if self.s3_secret.is_some() || self.cache_httpfs.is_some() {
             specs.push(ExtensionSpec::community("cache_httpfs").install_mode(mode));
         }
         specs.push(ExtensionSpec::community("duck_schema").install_mode(mode));
         specs.push(ExtensionSpec::community("duckdb_object_storage").install_mode(mode));
         specs.push(ExtensionSpec::core("quack").install_mode(mode));
+        specs.extend(self.extra_extensions.iter().cloned());
         specs
     }
 }
@@ -532,4 +569,46 @@ fn resolve_secret_value(
         return Ok(Some(trimmed));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_config_builders_append_extensions_and_init_sql() {
+        let mount = ObjectStorageMount::new("test.db", ObjectFsBackend::Memory);
+        let quack = QuackServeConfig::new("quack:127.0.0.1:9494", "tok");
+        let cfg = ServerConfig {
+            log_level: Level::INFO,
+            session: DuckdbSessionConfig::default(),
+            install_extensions: false,
+            admin_listen_addr: None,
+            checkpoint_interval: None,
+            s3_secret: None,
+            cache_httpfs: None,
+            mount,
+            quack,
+            extra_extensions: Vec::new(),
+            init_sql: Vec::new(),
+        }
+        .with_extension(ExtensionSpec::community("agent_runs"))
+        .with_init_sql("USE objdb;")
+        .with_init_sql_statements(["CALL migrate_agent_runs_schema();"]);
+
+        let names: Vec<String> = cfg.extension_specs().into_iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "duck_schema",
+                "duckdb_object_storage",
+                "quack",
+                "agent_runs"
+            ]
+        );
+        assert_eq!(
+            cfg.init_sql,
+            vec!["USE objdb;", "CALL migrate_agent_runs_schema();"]
+        );
+    }
 }

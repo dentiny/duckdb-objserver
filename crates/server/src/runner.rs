@@ -1,12 +1,16 @@
+use std::future::Future;
+use std::net::SocketAddr;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use duckdb_cli_wrapper::{query_duckdb_version, DuckdbSession, DuckdbVersion};
 use duckdb_util::QuackServeInfo;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use crate::admin;
 use crate::config::ServerConfig;
@@ -77,6 +81,17 @@ impl ObjServer {
         session
             .mount_object_storage(&cfg.mount, false)
             .context("failed to mount object storage database")?;
+
+        for (idx, sql) in cfg.init_sql.iter().enumerate() {
+            let trimmed = sql.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            tracing::info!(index = idx, "executing server init_sql statement");
+            session
+                .execute(trimmed)
+                .with_context(|| format!("failed to execute server init_sql[{idx}]"))?;
+        }
 
         tracing::info!(listen_uri = %cfg.quack.listen_uri, "starting quack server");
         let quack_info = session
@@ -215,27 +230,134 @@ impl Drop for ObjServer {
     }
 }
 
-/// Start `duckdb-objserver`, optional admin HTTP server, and optional periodic `CHECKPOINT`,
-/// run until `SIGINT`/`SIGTERM` or unexpected child exit, and perform a graceful shutdown.
-pub async fn run(cfg: ServerConfig) -> Result<()> {
-    let admin_addr = cfg.admin_listen_addr;
-    let checkpoint_interval = cfg.checkpoint_interval;
+/// Async supervisor wrapping a running [`ObjServer`] with optional admin HTTP server,
+/// periodic `CHECKPOINT`, child-process crash monitoring, and coordinated graceful shutdown.
+pub struct ManagedObjServer {
+    duckdb_version: DuckdbVersion,
+    quack_info: QuackServeInfo,
+    admin_addr: Option<SocketAddr>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    supervisor: Option<JoinHandle<Result<()>>>,
+}
 
-    let server = tokio::task::spawn_blocking(move || ObjServer::start(&cfg))
-        .await
-        .context("server startup task panicked")??;
-    let shared = Arc::new(Mutex::new(Some(server)));
+impl ManagedObjServer {
+    /// Start [`ObjServer`], bind the optional admin HTTP listener, and spawn the background
+    /// supervisor task (child crash monitoring + optional periodic `CHECKPOINT`).
+    pub async fn start(cfg: ServerConfig) -> Result<Self> {
+        let admin_addr_cfg = cfg.admin_listen_addr;
+        let checkpoint_interval = cfg.checkpoint_interval;
 
-    let admin_handle = if let Some(addr) = admin_addr {
-        let listener = TcpListener::bind(addr)
+        let server = tokio::task::spawn_blocking(move || ObjServer::start(&cfg))
             .await
-            .with_context(|| format!("failed to bind admin HTTP listener on {addr}"))?;
-        tracing::info!(%addr, "admin HTTP server listening (/healthz, /metrics)");
-        Some(tokio::spawn(admin::serve(listener, Arc::clone(&shared))))
-    } else {
-        None
-    };
+            .context("server startup task panicked")??;
+        let duckdb_version = server.duckdb_version().clone();
+        let quack_info = server.quack_info().clone();
+        let shared = Arc::new(Mutex::new(Some(server)));
 
+        let (admin_addr, admin_handle) = if let Some(addr) = admin_addr_cfg {
+            let listener = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("failed to bind admin HTTP listener on {addr}"))?;
+            let bound = listener
+                .local_addr()
+                .context("failed to read bound admin HTTP address")?;
+            tracing::info!(addr = %bound, "admin HTTP server listening (/healthz, /metrics)");
+            let handle = tokio::spawn(admin::serve(listener, Arc::clone(&shared)));
+            (Some(bound), Some(handle))
+        } else {
+            (None, None)
+        };
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let supervisor = tokio::spawn(supervise_server(
+            shared,
+            admin_handle,
+            checkpoint_interval,
+            shutdown_rx,
+        ));
+
+        Ok(Self {
+            duckdb_version,
+            quack_info,
+            admin_addr,
+            shutdown_tx: Some(shutdown_tx),
+            supervisor: Some(supervisor),
+        })
+    }
+
+    /// Return the server's detected DuckDB version.
+    pub fn duckdb_version(&self) -> &DuckdbVersion {
+        &self.duckdb_version
+    }
+
+    /// Return the active Quack server listen info.
+    pub fn quack_info(&self) -> &QuackServeInfo {
+        &self.quack_info
+    }
+
+    /// Return the actual bound admin HTTP listen address, if admin HTTP was enabled.
+    pub fn admin_addr(&self) -> Option<SocketAddr> {
+        self.admin_addr
+    }
+
+    /// Await the background supervisor task without requesting shutdown.
+    ///
+    /// Resolves early with an error if the underlying `duckdb` process exits unexpectedly,
+    /// allowing embedders to `tokio::select!` against other concurrent services.
+    pub async fn wait_exit(&mut self) -> Result<()> {
+        let Some(handle) = self.supervisor.as_mut() else {
+            return Ok(());
+        };
+        let res = handle
+            .await
+            .context("duckdb-objserver supervisor task panicked")?;
+        self.supervisor = None;
+        self.shutdown_tx = None;
+        res
+    }
+
+    /// Run until `shutdown` resolves or the supervised `duckdb` process exits unexpectedly,
+    /// then perform a graceful shutdown.
+    pub async fn run_until<F>(mut self, shutdown: F) -> Result<()>
+    where
+        F: Future<Output = ()>,
+    {
+        tokio::pin!(shutdown);
+        tokio::select! {
+            _ = &mut shutdown => self.shutdown().await,
+            res = self.wait_exit() => res,
+        }
+    }
+
+    /// Trigger graceful shutdown (`stop_quack` -> `CHECKPOINT` -> `DETACH` -> exit) and await
+    /// supervisor completion.
+    pub async fn shutdown(mut self) -> Result<()> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.supervisor.take() {
+            handle
+                .await
+                .context("duckdb-objserver supervisor task panicked")??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ManagedObjServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn supervise_server(
+    shared: Arc<Mutex<Option<ObjServer>>>,
+    admin_handle: Option<JoinHandle<()>>,
+    checkpoint_interval: Option<Duration>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) -> Result<()> {
     let mut poll = tokio::time::interval(PROCESS_POLL_INTERVAL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     poll.tick().await;
@@ -249,13 +371,10 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
         timer.tick().await;
     }
 
-    let shutdown = wait_for_shutdown_signal();
-    tokio::pin!(shutdown);
-
-    let signal_name = loop {
+    let run_result: Result<()> = loop {
         tokio::select! {
-            sig = &mut shutdown => {
-                break sig?;
+            _ = &mut shutdown_rx => {
+                break Ok(());
             }
             _ = poll.tick() => {
                 let exited = {
@@ -266,10 +385,9 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
                     }
                 };
                 if let Some(status) = exited {
-                    if let Some(handle) = admin_handle {
-                        handle.abort();
-                    }
-                    bail!("duckdb process exited unexpectedly with status {status}");
+                    break Err(anyhow::anyhow!(
+                        "duckdb process exited unexpectedly with status {status}"
+                    ));
                 }
             }
             _ = next_checkpoint_tick(checkpoint_timer.as_mut()) => {
@@ -292,12 +410,11 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
         }
     };
 
-    tracing::info!(signal = signal_name, "received shutdown signal");
     if let Some(handle) = admin_handle {
         handle.abort();
     }
 
-    tokio::task::spawn_blocking(move || {
+    let shutdown_res = tokio::task::spawn_blocking(move || {
         let server = shared.lock().expect("server mutex poisoned").take();
         if let Some(srv) = server {
             srv.shutdown()
@@ -306,9 +423,36 @@ pub async fn run(cfg: ServerConfig) -> Result<()> {
         }
     })
     .await
-    .context("server shutdown task panicked")??;
+    .context("server shutdown task panicked")?;
 
-    Ok(())
+    run_result?;
+    shutdown_res
+}
+
+/// Start [`ManagedObjServer`] and run until `shutdown` resolves or the child exits unexpectedly.
+pub async fn run_until<F>(cfg: ServerConfig, shutdown: F) -> Result<()>
+where
+    F: Future<Output = ()>,
+{
+    let server = ManagedObjServer::start(cfg).await?;
+    server.run_until(shutdown).await
+}
+
+/// Start `duckdb-objserver`, optional admin HTTP server, and optional periodic `CHECKPOINT`,
+/// run until `SIGINT`/`SIGTERM` or unexpected child exit, and perform a graceful shutdown.
+pub async fn run(cfg: ServerConfig) -> Result<()> {
+    let mut server = ManagedObjServer::start(cfg).await?;
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
+
+    tokio::select! {
+        sig = &mut shutdown => {
+            let signal_name = sig?;
+            tracing::info!(signal = signal_name, "received shutdown signal");
+            server.shutdown().await
+        }
+        res = server.wait_exit() => res,
+    }
 }
 
 async fn next_checkpoint_tick(timer: Option<&mut tokio::time::Interval>) {
