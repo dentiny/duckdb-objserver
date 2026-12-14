@@ -24,16 +24,8 @@ impl SchemaEvolveRequest {
         validate_non_empty(&self.rollback_sql, "rollback_sql")?;
 
         let mut args = vec![sql_literal(&self.target_table)];
-        if let Some(catalog) = &self.catalog_name {
-            validate_non_empty(catalog, "catalog_name")?;
-            validate_no_control_chars(catalog, "catalog_name")?;
-            args.push(format!("catalog_name := {}", sql_literal(catalog)));
-        }
-        if let Some(schema) = &self.schema_name {
-            validate_non_empty(schema, "schema_name")?;
-            validate_no_control_chars(schema, "schema_name")?;
-            args.push(format!("schema_name := {}", sql_literal(schema)));
-        }
+        push_optional_ident_arg(&mut args, "catalog_name", self.catalog_name.as_deref())?;
+        push_optional_ident_arg(&mut args, "schema_name", self.schema_name.as_deref())?;
         args.push(format!(
             "roll_forward_sql := {}",
             sql_literal(&self.roll_forward_sql)
@@ -76,22 +68,27 @@ impl SchemaRollbackRequest {
             }
             args.push(steps.to_string());
         }
-        if let Some(catalog) = &self.catalog_name {
-            validate_non_empty(catalog, "catalog_name")?;
-            validate_no_control_chars(catalog, "catalog_name")?;
-            args.push(format!("catalog_name := {}", sql_literal(catalog)));
-        }
-        if let Some(schema) = &self.schema_name {
-            validate_non_empty(schema, "schema_name")?;
-            validate_no_control_chars(schema, "schema_name")?;
-            args.push(format!("schema_name := {}", sql_literal(schema)));
-        }
+        push_optional_ident_arg(&mut args, "catalog_name", self.catalog_name.as_deref())?;
+        push_optional_ident_arg(&mut args, "schema_name", self.schema_name.as_deref())?;
 
         Ok(format!(
             "SELECT * FROM duck_schema_rollback({});",
             args.join(", ")
         ))
     }
+}
+
+fn push_optional_ident_arg(
+    args: &mut Vec<String>,
+    name: &str,
+    value: Option<&str>,
+) -> Result<()> {
+    if let Some(val) = value {
+        validate_non_empty(val, name)?;
+        validate_no_control_chars(val, name)?;
+        args.push(format!("{name} := {}", sql_literal(val)));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

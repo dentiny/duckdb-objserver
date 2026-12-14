@@ -80,14 +80,15 @@ fn server_client_e2e_concurrency_schema_and_restart_persistence() {
         "expected wrong token to be rejected"
     );
 
-    // 3. Valid client connects, verifies DuckDB version match, and runs duck_schema evolve/rollback.
+    // 3. Valid client connects, verifies DuckDB version match, and runs duck_schema evolve/rollback
+    //    against the persisted `objdb` catalog.
     let client_cfg = build_client_config(port, token);
     let mut client = QuackClient::connect(&client_cfg).expect("connect QuackClient");
     assert_eq!(client.server_version(), Some(client.client_version()));
 
     let v1 = SchemaEvolveRequest {
         target_table: "schema_demo".to_owned(),
-        catalog_name: None,
+        catalog_name: Some("objdb".to_owned()),
         schema_name: None,
         roll_forward_sql: "CREATE TABLE schema_demo (id INTEGER);".to_owned(),
         rollback_sql: "DROP TABLE schema_demo;".to_owned(),
@@ -98,7 +99,7 @@ fn server_client_e2e_concurrency_schema_and_restart_persistence() {
 
     let v2 = SchemaEvolveRequest {
         target_table: "schema_demo".to_owned(),
-        catalog_name: None,
+        catalog_name: Some("objdb".to_owned()),
         schema_name: None,
         roll_forward_sql: "ALTER TABLE schema_demo ADD COLUMN note VARCHAR;".to_owned(),
         rollback_sql: "ALTER TABLE schema_demo DROP COLUMN note;".to_owned(),
@@ -109,7 +110,7 @@ fn server_client_e2e_concurrency_schema_and_restart_persistence() {
 
     let rb = SchemaRollbackRequest {
         target_table: "schema_demo".to_owned(),
-        catalog_name: None,
+        catalog_name: Some("objdb".to_owned()),
         schema_name: None,
         steps: Some(1),
     };
@@ -151,7 +152,7 @@ fn server_client_e2e_concurrency_schema_and_restart_persistence() {
     // 5. Graceful shutdown (stop_quack -> checkpoint -> detach -> shutdown).
     server.shutdown().expect("graceful server shutdown");
 
-    // 6. Restart a fresh server on the same object-storage root and verify data persisted.
+    // 6. Restart a fresh server on the same object-storage root and verify data & schema history persisted.
     let port2 = pick_free_port();
     let server_cfg2 = build_server_config(port2, objfs_root, token);
     let server2 = ObjServer::start(&server_cfg2).expect("restart ObjServer");
@@ -165,6 +166,11 @@ fn server_client_e2e_concurrency_schema_and_restart_persistence() {
         rows[0]["cnt"].as_i64(),
         Some((WORKERS * ROWS_PER_WORKER) as i64)
     );
+    let ver_rows = client2
+        .query_json("SELECT current_version, latest_stored_version FROM duck_schema_version('schema_demo', catalog_name := 'objdb');")
+        .expect("query persisted duck_schema_version");
+    assert_eq!(ver_rows[0]["current_version"], 1);
+    assert_eq!(ver_rows[0]["latest_stored_version"], 2);
     client2.close().expect("close client2");
     server2.shutdown().expect("shutdown server2");
 }
