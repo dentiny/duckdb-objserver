@@ -6,7 +6,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::runner::ObjServer;
 
-/// Serve minimal HTTP/1.1 `/healthz` and `/metrics` endpoints on `listener`.
+/// Serve minimal read-only HTTP/1.1 observability endpoints on `listener`:
+/// `/healthz`, `/metrics`, `/debug/memory`, `/debug/extensions`, and `/debug/databases`.
 pub async fn serve(listener: TcpListener, server: Arc<Mutex<Option<ObjServer>>>) {
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -48,7 +49,8 @@ async fn handle_connection(
 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("");
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     let (status, body) = match (method, path) {
         ("GET", "/healthz") => {
@@ -73,24 +75,13 @@ async fn handle_connection(
                 ),
             }
         }
-        ("GET", "/metrics") => {
-            let res = tokio::task::spawn_blocking(move || {
-                let mut guard = server.lock().expect("server mutex poisoned");
-                guard.as_mut().map(ObjServer::collect_metrics)
-            })
-            .await;
-
-            match res {
-                Ok(Some(payload)) => ("200 OK", payload.to_string()),
-                Ok(None) => (
-                    "503 Service Unavailable",
-                    json!({ "error": "server is shutting down" }).to_string(),
-                ),
-                Err(err) => (
-                    "500 Internal Server Error",
-                    json!({ "error": err.to_string() }).to_string(),
-                ),
-            }
+        ("GET", "/metrics") => dispatch_collector(server, ObjServer::collect_metrics).await,
+        ("GET", "/debug/memory") => dispatch_collector(server, ObjServer::collect_memory).await,
+        ("GET", "/debug/extensions") => {
+            dispatch_collector(server, ObjServer::collect_extensions).await
+        }
+        ("GET", "/debug/databases") => {
+            dispatch_collector(server, ObjServer::collect_databases).await
         }
         _ => ("404 Not Found", json!({ "error": "not found" }).to_string()),
     };
@@ -102,4 +93,27 @@ async fn handle_connection(
     let mut stream = reader.into_inner();
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await
+}
+
+async fn dispatch_collector(
+    server: Arc<Mutex<Option<ObjServer>>>,
+    collect: fn(&mut ObjServer) -> serde_json::Value,
+) -> (&'static str, String) {
+    let res = tokio::task::spawn_blocking(move || {
+        let mut guard = server.lock().expect("server mutex poisoned");
+        guard.as_mut().map(collect)
+    })
+    .await;
+
+    match res {
+        Ok(Some(payload)) => ("200 OK", payload.to_string()),
+        Ok(None) => (
+            "503 Service Unavailable",
+            json!({ "error": "server is shutting down" }).to_string(),
+        ),
+        Err(err) => (
+            "500 Internal Server Error",
+            json!({ "error": err.to_string() }).to_string(),
+        ),
+    }
 }
