@@ -124,7 +124,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "duckdb-cli-wrapper"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "duckdb-util",
  "serde",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "duckdb-objclient"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "duckdb-objserver"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -165,9 +165,12 @@ dependencies = [
 
 [[package]]
 name = "duckdb-util"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38d260cdf7f26207f5fcdf65f835d510da8504d8cf8f28cd9cb1dbc65a9d6a28"
+checksum = "a7b2cd3c1ce28b83bf4266bbbb70c508c9b1b814b0f2598a39be067611afc228"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "errno"
