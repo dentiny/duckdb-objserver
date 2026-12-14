@@ -473,15 +473,6 @@ async fn supervise_server(
     shutdown_res
 }
 
-/// Start [`ManagedObjServer`] and run until `shutdown` resolves or the child exits unexpectedly.
-pub async fn run_until<F>(cfg: ServerConfig, shutdown: F) -> Result<()>
-where
-    F: Future<Output = ()>,
-{
-    let server = ManagedObjServer::start(cfg).await?;
-    server.run_until(shutdown).await
-}
-
 /// Start `duckdb-objserver`, optional admin HTTP server, and optional periodic `CHECKPOINT`,
 /// run until `SIGINT`/`SIGTERM` or unexpected child exit, and perform a graceful shutdown.
 pub async fn run(cfg: ServerConfig) -> Result<()> {
