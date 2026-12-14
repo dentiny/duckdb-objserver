@@ -36,6 +36,8 @@ fn build_server_config(port: u16, root: PathBuf, token: &str) -> ServerConfig {
         cache_httpfs: None,
         mount,
         quack,
+        extra_extensions: Vec::new(),
+        init_sql: Vec::new(),
     }
 }
 
@@ -466,4 +468,67 @@ async fn async_quack_client_session_init_and_on_connect_hook() {
     assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
 
     client.close().await.expect("close pool");
+}
+
+#[tokio::test]
+async fn managed_objserver_init_sql_admin_and_graceful_shutdown() {
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug, Deserialize)]
+    struct IdRow {
+        id: i64,
+    }
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let objfs_root = tmp.path().join("objfs");
+    let token = "e2e-managed-token";
+    let port = pick_free_port();
+
+    let mut server_cfg = build_server_config(port, objfs_root.clone(), token)
+        .with_init_sql("CREATE TABLE objdb.main.boot_items (id INTEGER);")
+        .with_init_sql("INSERT INTO objdb.main.boot_items VALUES (7);");
+    server_cfg.admin_listen_addr = Some("127.0.0.1:0".parse::<SocketAddr>().unwrap());
+
+    let managed = duckdb_objserver::ManagedObjServer::start(server_cfg)
+        .await
+        .expect("start ManagedObjServer");
+    let admin_addr = managed.admin_addr().expect("admin_addr bound");
+
+    // Verify admin `/healthz` responds 200 OK.
+    let mut stream = tokio::net::TcpStream::connect(admin_addr)
+        .await
+        .expect("connect admin HTTP");
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write healthz request");
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .await
+        .expect("read healthz response");
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "unexpected healthz response: {resp}"
+    );
+
+    // Verify `init_sql` already ran before `quack_serve` accepted connections.
+    let client = AsyncQuackClient::connect_with_pool(
+        build_client_config(port, token),
+        QuackPoolConfig::default().with_max_size(1),
+    )
+    .await
+    .expect("connect AsyncQuackClient");
+    let row: Option<IdRow> = client
+        .query_optional("SELECT id FROM objdb.main.boot_items;")
+        .await
+        .expect("query boot_items");
+    assert_eq!(row.expect("boot_items row").id, 7);
+
+    client.close().await.expect("close client pool");
+    managed
+        .shutdown()
+        .await
+        .expect("graceful shutdown ManagedObjServer");
 }
