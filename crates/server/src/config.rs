@@ -288,9 +288,8 @@ impl S3Args {
         };
         let temp_mount = ObjectStorageMount::new(db_name, backend.clone());
 
-        let mut secret = S3SecretConfig::new("duckdb_objfs_s3", region)
-            .temporary(false)
-            .with_credentials(credentials);
+        let mut secret =
+            S3SecretConfig::new("duckdb_objfs_s3", region).with_credentials(credentials);
         if let Some(ep) = self.s3_endpoint {
             secret = secret.with_endpoint(ep);
         }
