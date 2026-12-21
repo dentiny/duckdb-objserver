@@ -810,5 +810,29 @@ async fn async_quack_client_timestamp_and_json_roundtrip() {
         .expect("query cast-varchar json row");
     assert_eq!(cast_row.as_ref(), Some(&rows[0]));
 
+    // Verify structured SQL error classification against live ObjServer constraint failures.
+    let dup_err = client
+        .execute_params(
+            "INSERT INTO objdb.main.events VALUES ($1, $2, $3, $4, $5);",
+            params![
+                1_i64,
+                t1,
+                None::<DateTime<Utc>>,
+                serde_json::json!({}),
+                None::<serde_json::Value>,
+            ],
+        )
+        .await
+        .expect_err("duplicate primary key should fail");
+    assert!(duckdb_objclient::is_duplicate_key(&dup_err));
+    assert!(duckdb_objclient::is_constraint_violation(&dup_err));
+
+    let null_err = client
+        .execute("INSERT INTO objdb.main.events (id, created_at, metadata) VALUES (3, NULL, '{}');")
+        .await
+        .expect_err("NOT NULL constraint should fail");
+    assert!(!duckdb_objclient::is_duplicate_key(&null_err));
+    assert!(duckdb_objclient::is_constraint_violation(&null_err));
+
     client.close().await.expect("close client pool");
 }
