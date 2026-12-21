@@ -851,3 +851,41 @@ async fn async_quack_client_timestamp_and_json_roundtrip() {
 
     client.close().await.expect("close client pool");
 }
+
+#[tokio::test]
+async fn ephemeral_objserver_start_and_restart_persistence() {
+    #[derive(Debug, Deserialize)]
+    struct Row {
+        val: String,
+    }
+
+    let mut server = ObjServer::start_ephemeral().expect("start ephemeral ObjServer");
+    let client_cfg = ClientConfig {
+        log_level: Level::WARN,
+        session: DuckdbSessionConfig::default(),
+        install_extensions: false,
+        quack: server.quack_attach_config(),
+    };
+
+    let client = AsyncQuackClient::connect(client_cfg)
+        .await
+        .expect("connect to ephemeral ObjServer");
+    client
+        .execute(&format!(
+            "CREATE TABLE {}.main.kv (val VARCHAR); INSERT INTO {}.main.kv VALUES ('persisted');",
+            server.db_alias(),
+            server.db_alias(),
+        ))
+        .await
+        .expect("write before restart");
+
+    server.restart().expect("restart ephemeral ObjServer");
+
+    let row: Option<Row> = client
+        .query_optional(&format!("SELECT val FROM {}.main.kv;", server.db_alias()))
+        .await
+        .expect("query after restart");
+    assert_eq!(row.expect("persisted row").val, "persisted");
+
+    client.close().await.expect("close client pool");
+}
