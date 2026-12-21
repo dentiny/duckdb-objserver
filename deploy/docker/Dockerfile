@@ -37,7 +37,7 @@ RUN set -eux; \
 ENV DUCKDB_EXTENSION_DIR=/opt/duckdb/extensions
 RUN mkdir -p "${DUCKDB_EXTENSION_DIR}" /tmp/duckdb \
     && /usr/local/bin/duckdb -no-agent -batch \
-        -c "SET extension_directory = '${DUCKDB_EXTENSION_DIR}';" \
+        -c "SET extension_directories = ['${DUCKDB_EXTENSION_DIR}'];" \
         -c "FORCE INSTALL cache_httpfs FROM community;" \
         -c "FORCE INSTALL duck_schema FROM community;" \
         -c "FORCE INSTALL duckdb_object_storage FROM community;" \
