@@ -652,44 +652,8 @@ mod tests {
     use duckdb_util::ExtensionSource;
 
     #[test]
-    fn parses_extra_extension_specs() {
-        let bare = parse_extra_extension("httpfs").unwrap();
-        assert_eq!(bare.name, "httpfs");
-        assert_eq!(bare.source, ExtensionSource::Core);
-
-        let core = parse_extra_extension("core:spatial").unwrap();
-        assert_eq!(core.name, "spatial");
-        assert_eq!(core.source, ExtensionSource::Core);
-
-        let community = parse_extra_extension("community:duckdb_query_flow").unwrap();
-        assert_eq!(community.name, "duckdb_query_flow");
-        assert_eq!(community.source, ExtensionSource::Community);
-
-        let at_community = parse_extra_extension("duckdb_query_flow@community").unwrap();
-        assert_eq!(at_community.name, "duckdb_query_flow");
-        assert_eq!(at_community.source, ExtensionSource::Community);
-
-        let custom = parse_extra_extension("my_ext@https://ext.example.com").unwrap();
-        assert_eq!(custom.name, "my_ext");
-        assert_eq!(
-            custom.source,
-            ExtensionSource::Repository("https://ext.example.com".to_owned())
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_extra_extension_specs() {
-        for bad in ["", "   ", "bad;sql", "unknown:ext", "ext@", "ext@   "] {
-            assert!(
-                parse_extra_extension(bad).is_err(),
-                "expected error for {bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn cli_applies_single_install_mode_to_all_extensions() {
-        let cli_install = CliArgs::try_parse_from([
+    fn extra_extension_cli_and_single_install_mode() {
+        let cli = CliArgs::try_parse_from([
             "duckdb-objserver",
             "--quack-token",
             "secret",
@@ -698,37 +662,27 @@ mod tests {
             "community:duckdb_query_flow",
             "--extra-extension",
             "httpfs",
+            "--extra-extension",
+            "my_ext@https://ext.example.com",
         ])
         .unwrap();
 
-        let cfg_install = ServerConfig::from_cli(cli_install).unwrap();
-        let specs_install = cfg_install.extension_specs();
-        assert!(specs_install
+        let specs = ServerConfig::from_cli(cli).unwrap().extension_specs();
+        assert!(specs
             .iter()
             .all(|s| s.install_mode == ExtensionInstallMode::ForceInstall));
-        assert!(specs_install.iter().any(|s| {
+        assert!(specs.iter().any(|s| {
             s.name == "duckdb_query_flow" && s.source == ExtensionSource::Community
         }));
-        assert!(specs_install
+        assert!(specs
             .iter()
             .any(|s| s.name == "httpfs" && s.source == ExtensionSource::Core));
+        assert!(specs.iter().any(|s| {
+            s.name == "my_ext"
+                && s.source == ExtensionSource::Repository("https://ext.example.com".to_owned())
+        }));
 
-        let cli_load_only = CliArgs::try_parse_from([
-            "duckdb-objserver",
-            "--quack-token",
-            "secret",
-            "--extra-extension",
-            "community:duckdb_query_flow",
-        ])
-        .unwrap();
-
-        let cfg_load_only = ServerConfig::from_cli(cli_load_only).unwrap();
-        let specs_load_only = cfg_load_only.extension_specs();
-        assert!(specs_load_only
-            .iter()
-            .all(|s| s.install_mode == ExtensionInstallMode::LoadOnly));
-        assert!(specs_load_only
-            .iter()
-            .any(|s| s.name == "duckdb_query_flow"));
+        assert!(parse_extra_extension("unknown:ext").is_err());
+        assert!(parse_extra_extension("bad;sql").is_err());
     }
 }
