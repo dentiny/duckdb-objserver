@@ -12,7 +12,7 @@ use tokio::sync::Semaphore;
 use crate::client::QuackClient;
 use crate::config::ClientConfig;
 use crate::params::SqlParam;
-use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
+use crate::schema::{SchemaEvolveRequest, SchemaMigration, SchemaRollbackRequest, SchemaTarget};
 
 /// Callback invoked once per newly established (or reconnected) [`QuackClient`] session in an
 /// [`AsyncQuackClient`] pool.
@@ -435,6 +435,24 @@ impl AsyncQuackClient {
         F: FnOnce(&mut QuackClient) -> Result<T> + Send + 'static,
     {
         self.with_client(move |client| client.with_transaction(op))
+            .await
+    }
+
+    /// Query the current `APPLIED` schema version for `target` via `duck_schema_version`,
+    /// returning `0` if no migrations have been applied.
+    pub async fn schema_version(&self, target: SchemaTarget) -> Result<i64> {
+        self.with_client_retry(move |client| client.schema_version(&target))
+            .await
+    }
+
+    /// Apply all migrations newer than [`Self::schema_version`] to `target` via
+    /// `duck_schema_evolve`, returning the number of newly applied migrations.
+    pub async fn apply_migrations(
+        &self,
+        target: SchemaTarget,
+        migrations: &'static [SchemaMigration],
+    ) -> Result<usize> {
+        self.with_client(move |client| client.apply_migrations(&target, migrations))
             .await
     }
 
