@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Result};
@@ -186,6 +187,100 @@ macro_rules! params {
     };
 }
 
+/// Lightweight SQL builder that tracks `$1`, `$2`, ... placeholder indices alongside [`SqlParam`]s.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SqlBuilder {
+    sql: String,
+    params: Vec<SqlParam>,
+}
+
+impl SqlBuilder {
+    pub fn new(sql: impl Into<String>) -> Self {
+        Self {
+            sql: sql.into(),
+            params: Vec::new(),
+        }
+    }
+
+    /// Append a SQL fragment verbatim.
+    pub fn push(&mut self, fragment: impl AsRef<str>) -> &mut Self {
+        self.sql.push_str(fragment.as_ref());
+        self
+    }
+
+    /// Bind a parameter and append its `$N` placeholder to the SQL string.
+    pub fn push_bind(&mut self, value: impl Into<SqlParam>) -> &mut Self {
+        self.params.push(value.into());
+        let _ = write!(self.sql, "${}", self.params.len());
+        self
+    }
+
+    /// Return a helper that inserts `sep` between successive fragments or bindings
+    /// (e.g. `", "` for `UPDATE ... SET` or `" AND "` for `WHERE`).
+    pub fn separated<'a>(&'a mut self, sep: &'a str) -> Separated<'a> {
+        Separated {
+            builder: self,
+            sep,
+            first: true,
+        }
+    }
+
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    pub fn params(&self) -> &[SqlParam] {
+        &self.params
+    }
+
+    pub fn into_parts(self) -> (String, Vec<SqlParam>) {
+        (self.sql, self.params)
+    }
+}
+
+/// Separator-aware view returned by [`SqlBuilder::separated`].
+pub struct Separated<'a> {
+    builder: &'a mut SqlBuilder,
+    sep: &'a str,
+    first: bool,
+}
+
+impl Separated<'_> {
+    fn write_sep(&mut self) {
+        if self.first {
+            self.first = false;
+        } else {
+            self.builder.push(self.sep);
+        }
+    }
+
+    /// Insert the separator (unless first) and append `fragment`.
+    pub fn push(&mut self, fragment: impl AsRef<str>) -> &mut Self {
+        self.write_sep();
+        self.builder.push(fragment);
+        self
+    }
+
+    /// Insert the separator (unless first) and bind `value` as `$N`.
+    pub fn push_bind(&mut self, value: impl Into<SqlParam>) -> &mut Self {
+        self.write_sep();
+        self.builder.push_bind(value);
+        self
+    }
+
+    /// Append `fragment` without inserting a separator.
+    pub fn push_unseparated(&mut self, fragment: impl AsRef<str>) -> &mut Self {
+        self.builder.push(fragment);
+        self
+    }
+
+    /// Bind `value` as `$N` without inserting a separator (e.g. after `push("col = ")`).
+    pub fn push_bind_unseparated(&mut self, value: impl Into<SqlParam>) -> &mut Self {
+        self.builder.push_bind(value);
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +318,48 @@ mod tests {
             SqlParam::from(None::<DateTime<Utc>>).to_sql().unwrap(),
             "NULL"
         );
+    }
+
+    #[test]
+    fn sql_builder_builds_dynamic_update_and_where() {
+        let mut update = SqlBuilder::new("UPDATE datasets SET ");
+        {
+            let mut sets = update.separated(", ");
+            sets.push("team = ").push_bind_unseparated("pretrain");
+            sets.push("description = ")
+                .push_bind_unseparated(None::<&str>);
+        }
+        update
+            .push(" WHERE region = ")
+            .push_bind("us-ashburn-1")
+            .push(" AND filepath = ")
+            .push_bind("/a/b");
+
+        assert_eq!(
+            update.sql(),
+            "UPDATE datasets SET team = $1, description = $2 WHERE region = $3 AND filepath = $4"
+        );
+        assert_eq!(
+            update.params(),
+            &[
+                SqlParam::from("pretrain"),
+                SqlParam::Null,
+                SqlParam::from("us-ashburn-1"),
+                SqlParam::from("/a/b"),
+            ]
+        );
+
+        let mut query = SqlBuilder::new("SELECT * FROM datasets WHERE team IN (");
+        {
+            let mut list = query.separated(", ");
+            list.push_bind("a").push_bind("b");
+        }
+        query.push(") LIMIT ").push_bind(10_i64);
+        let (sql, params) = query.into_parts();
+        assert_eq!(
+            sql,
+            "SELECT * FROM datasets WHERE team IN ($1, $2) LIMIT $3"
+        );
+        assert_eq!(params.len(), 3);
     }
 }

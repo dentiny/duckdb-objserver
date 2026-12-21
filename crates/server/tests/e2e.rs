@@ -810,5 +810,44 @@ async fn async_quack_client_timestamp_and_json_roundtrip() {
         .expect("query cast-varchar json row");
     assert_eq!(cast_row.as_ref(), Some(&rows[0]));
 
+    // Verify SqlBuilder dynamic UPDATE + dynamic WHERE/IN against live ObjServer.
+    let mut update = duckdb_objclient::SqlBuilder::new("UPDATE objdb.main.events SET ");
+    {
+        let mut sets = update.separated(", ");
+        sets.push("finished_at = ").push_bind_unseparated(t2);
+        sets.push("metadata = ")
+            .push_bind_unseparated(serde_json::json!({"updated": true}));
+    }
+    update.push(" WHERE id = ").push_bind(2_i64);
+    let (update_sql, update_params) = update.into_parts();
+    client
+        .execute_params(update_sql, update_params)
+        .await
+        .expect("dynamic update via SqlBuilder");
+
+    let mut select = duckdb_objclient::SqlBuilder::new(
+        "SELECT id, created_at, finished_at, metadata, extra FROM objdb.main.events WHERE id IN (",
+    );
+    {
+        let mut ids = select.separated(", ");
+        ids.push_bind(1_i64).push_bind(2_i64);
+    }
+    select
+        .push(") AND finished_at = ")
+        .push_bind(t2)
+        .push(" ORDER BY id LIMIT ")
+        .push_bind(10_i64);
+    let (select_sql, select_params) = select.into_parts();
+    let updated_rows: Vec<EventRow> = client
+        .query_as_params(select_sql, select_params)
+        .await
+        .expect("dynamic select via SqlBuilder");
+    assert_eq!(updated_rows.len(), 2);
+    assert_eq!(updated_rows[1].finished_at, Some(t2));
+    assert_eq!(
+        updated_rows[1].metadata,
+        serde_json::json!({"updated": true})
+    );
+
     client.close().await.expect("close client pool");
 }
