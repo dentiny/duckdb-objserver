@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
 use duckdb_util::sql_literal;
 
 static PREPARE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -16,6 +17,8 @@ pub enum SqlParam {
     Text(String),
     /// Serialized as `CAST('<json>' AS JSON)`.
     Json(serde_json::Value),
+    /// Serialized as `CAST('<rfc3339-micros-utc>' AS TIMESTAMPTZ)`.
+    Timestamp(DateTime<Utc>),
     /// Pre-validated raw SQL expression (e.g. DuckDB `STRUCT` or `LIST` literal).
     RawSql(String),
 }
@@ -50,6 +53,10 @@ impl SqlParam {
                 let raw = serde_json::to_string(val)?;
                 reject_nul(&raw, "Json parameter")?;
                 Ok(format!("CAST({} AS JSON)", sql_literal(&raw)))
+            }
+            Self::Timestamp(ts) => {
+                let formatted = ts.to_rfc3339_opts(SecondsFormat::Micros, true);
+                Ok(format!("CAST({} AS TIMESTAMPTZ)", sql_literal(&formatted)))
             }
             Self::RawSql(expr) => {
                 reject_nul(expr, "RawSql parameter")?;
@@ -149,6 +156,12 @@ impl From<serde_json::Value> for SqlParam {
     }
 }
 
+impl From<DateTime<Utc>> for SqlParam {
+    fn from(v: DateTime<Utc>) -> Self {
+        Self::Timestamp(v)
+    }
+}
+
 impl<T: Into<SqlParam>> From<Option<T>> for SqlParam {
     fn from(v: Option<T>) -> Self {
         match v {
@@ -194,5 +207,21 @@ mod tests {
     #[test]
     fn rejects_nul_bytes_in_text_param() {
         assert!(SqlParam::from("bad\0str").to_sql().is_err());
+    }
+
+    #[test]
+    fn renders_timestamp_param_as_utc_timestamptz() {
+        let ts = DateTime::parse_from_rfc3339("2026-12-20T15:15:00.123456-08:00")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        assert_eq!(
+            SqlParam::from(ts).to_sql().unwrap(),
+            "CAST('2026-12-20T23:15:00.123456Z' AS TIMESTAMPTZ)"
+        );
+        assert_eq!(
+            SqlParam::from(None::<DateTime<Utc>>).to_sql().unwrap(),
+            "NULL"
+        );
     }
 }
