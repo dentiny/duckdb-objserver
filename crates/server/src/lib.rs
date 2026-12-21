@@ -5,4 +5,4 @@ pub mod runner;
 
 pub use config::ServerConfig;
 pub use metrics::MetricQuery;
-pub use runner::{ManagedObjServer, ObjServer};
+pub use runner::{EphemeralObjServer, ManagedObjServer, ObjServer};
