@@ -7,7 +7,9 @@ use serde::de::DeserializeOwned;
 
 use crate::config::ClientConfig;
 use crate::params::{build_prepared_statements, SqlParam};
-use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
+use crate::schema::{
+    validate_migrations, SchemaEvolveRequest, SchemaMigration, SchemaRollbackRequest, SchemaTarget,
+};
 
 /// A managed client connection to a `duckdb-objserver` instance over the `quack` protocol.
 pub struct QuackClient {
@@ -189,6 +191,69 @@ impl QuackClient {
                 std::panic::resume_unwind(payload);
             }
         }
+    }
+
+    /// Query the current `APPLIED` schema version for `target` via `duck_schema_version`,
+    /// returning `0` if no migrations have been applied.
+    pub fn schema_version(&mut self, target: &SchemaTarget) -> Result<i64> {
+        #[derive(serde::Deserialize)]
+        struct VersionRow {
+            current_version: i64,
+        }
+
+        let sql = target.version_sql()?;
+        let row: Option<VersionRow> = self
+            .query_optional(&sql)
+            .context("failed to execute duck_schema_version")?;
+        Ok(row.map_or(0, |r| r.current_version))
+    }
+
+    /// Apply all migrations newer than [`Self::schema_version`] to `target` via
+    /// `duck_schema_evolve`, returning the number of newly applied migrations.
+    ///
+    /// Safe for concurrent startup across multiple replicas: if a peer advances
+    /// the target to the same version first, this method detects the updated
+    /// version and continues cleanly.
+    pub fn apply_migrations(
+        &mut self,
+        target: &SchemaTarget,
+        migrations: &[SchemaMigration],
+    ) -> Result<usize> {
+        validate_migrations(migrations)?;
+
+        let mut current = self.schema_version(target)?;
+        let mut applied = 0;
+
+        for migration in migrations {
+            if migration.version <= current {
+                continue;
+            }
+            let req = target.evolve_request(migration);
+            if let Err(err) = self.schema_evolve(&req) {
+                if let Ok(latest) = self.schema_version(target) {
+                    current = latest;
+                    if current >= migration.version {
+                        tracing::info!(
+                            table = %target.target_table,
+                            version = migration.version,
+                            name = migration.name,
+                            "schema migration already applied by concurrent peer"
+                        );
+                        continue;
+                    }
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to apply migration {} ({}) to {}",
+                        migration.version, migration.name, target.target_table
+                    )
+                });
+            }
+            current = migration.version;
+            applied += 1;
+        }
+
+        Ok(applied)
     }
 
     /// Apply a versioned schema evolution using the `duck_schema` extension.

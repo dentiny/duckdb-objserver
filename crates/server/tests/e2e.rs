@@ -5,7 +5,7 @@ use std::thread;
 use duckdb_cli_wrapper::DuckdbSessionConfig;
 use duckdb_objclient::{
     params, AsyncQuackClient, ClientConfig, QuackClient, QuackPoolConfig, SchemaEvolveRequest,
-    SchemaRollbackRequest,
+    SchemaMigration, SchemaRollbackRequest, SchemaTarget,
 };
 use duckdb_objserver::config::ServerConfig;
 use duckdb_objserver::runner::ObjServer;
@@ -583,4 +583,109 @@ async fn managed_objserver_init_sql_admin_and_graceful_shutdown() {
         .shutdown()
         .await
         .expect("graceful shutdown ManagedObjServer");
+}
+
+#[tokio::test]
+async fn async_quack_client_schema_version_and_apply_migrations() {
+    static V1: &[SchemaMigration] = &[SchemaMigration {
+        version: 1,
+        name: "0001_initial",
+        roll_forward_sql: "CREATE SCHEMA IF NOT EXISTS custom_ns;\n\
+            CREATE TABLE custom_ns.records (\n\
+                id INTEGER PRIMARY KEY,\n\
+                name VARCHAR NOT NULL\n\
+            );\n",
+        rollback_sql: "DROP TABLE custom_ns.records;\nDROP SCHEMA IF EXISTS custom_ns;\n",
+    }];
+    static V2: &[SchemaMigration] = &[
+        V1[0],
+        SchemaMigration {
+            version: 2,
+            name: "0002_add_note",
+            roll_forward_sql: "ALTER TABLE custom_ns.records ADD COLUMN note VARCHAR;",
+            rollback_sql: "ALTER TABLE custom_ns.records DROP COLUMN note;",
+        },
+    ];
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let objfs_root = tmp.path().join("objfs");
+    let token = "e2e-migrations-token";
+    let port = pick_free_port();
+
+    let server_cfg = build_server_config(port, objfs_root, token);
+    let _server = ObjServer::start(&server_cfg).expect("start ObjServer");
+
+    let client = AsyncQuackClient::connect(build_client_config(port, token))
+        .await
+        .expect("connect AsyncQuackClient");
+
+    let target = SchemaTarget::new("records")
+        .with_catalog("objdb")
+        .with_schema("custom_ns");
+
+    assert_eq!(
+        client
+            .schema_version(target.clone())
+            .await
+            .expect("initial version"),
+        0
+    );
+
+    // First apply runs v1; re-apply is idempotent.
+    assert_eq!(
+        client
+            .apply_migrations(target.clone(), V1)
+            .await
+            .expect("apply v1"),
+        1
+    );
+    assert_eq!(
+        client
+            .schema_version(target.clone())
+            .await
+            .expect("version after v1"),
+        1
+    );
+    assert_eq!(
+        client
+            .apply_migrations(target.clone(), V1)
+            .await
+            .expect("reapply v1"),
+        0
+    );
+
+    // Evolve to v2, then roll back 1 step.
+    assert_eq!(
+        client
+            .apply_migrations(target.clone(), V2)
+            .await
+            .expect("apply v2"),
+        1
+    );
+    assert_eq!(
+        client
+            .schema_version(target.clone())
+            .await
+            .expect("version after v2"),
+        2
+    );
+
+    client
+        .schema_rollback(SchemaRollbackRequest {
+            target_table: target.target_table.clone(),
+            catalog_name: target.catalog_name.clone(),
+            schema_name: target.schema_name.clone(),
+            steps: Some(1),
+        })
+        .await
+        .expect("rollback v2");
+    assert_eq!(
+        client
+            .schema_version(target)
+            .await
+            .expect("version after rollback"),
+        1
+    );
+
+    client.close().await.expect("close client pool");
 }
