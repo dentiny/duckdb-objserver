@@ -7,8 +7,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, ValueEnum};
 use duckdb_cli_wrapper::DuckdbSessionConfig;
 use duckdb_util::{
-    CachePolicy, ExtensionInstallMode, ExtensionSpec, ObjectFsBackend, ObjectStorageMount,
-    ObjfsCacheConfig, QuackServeConfig, S3Credentials, S3SecretConfig, S3UrlStyle,
+    install_and_load_sql, CachePolicy, ExtensionInstallMode, ExtensionSpec, ObjectFsBackend,
+    ObjectStorageMount, ObjfsCacheConfig, QuackServeConfig, S3Credentials, S3SecretConfig,
+    S3UrlStyle,
 };
 use tracing::Level;
 
@@ -65,6 +66,13 @@ pub struct DuckdbArgs {
     /// Run `FORCE INSTALL` before `LOAD` for extensions (default is `LOAD` only for pre-baked images).
     #[arg(long, default_value_t = false)]
     pub install_extensions: bool,
+
+    /// Extra DuckDB extensions to install/load on startup (repeatable).
+    ///
+    /// Formats: `<name>` or `core:<name>` (core repo), `community:<name>` (community repo),
+    /// or `<name>@<repository>` (custom repository URL or alias).
+    #[arg(long = "extra-extension", value_name = "SPEC")]
+    pub extra_extensions: Vec<String>,
 }
 
 impl DuckdbArgs {
@@ -448,6 +456,12 @@ impl ServerConfig {
     /// Resolve and validate [`ServerConfig`] from CLI arguments.
     pub fn from_cli(cli: CliArgs) -> Result<Self> {
         let install_extensions = cli.duckdb.install_extensions;
+        let extra_extensions = cli
+            .duckdb
+            .extra_extensions
+            .iter()
+            .map(|raw| parse_extra_extension(raw))
+            .collect::<Result<Vec<_>>>()?;
         let session = cli.duckdb.into_session_config();
         let quack = cli.quack.into_quack_config()?;
         let cache_httpfs = cli.cache_httpfs.into_cache_policy()?;
@@ -500,7 +514,7 @@ impl ServerConfig {
             cache_httpfs,
             mount,
             quack,
-            extra_extensions: Vec::new(),
+            extra_extensions,
             init_sql: Vec::new(),
             metric_queries: Vec::new(),
         })
@@ -541,13 +555,20 @@ impl ServerConfig {
         self
     }
 
-    /// Ordered list of extensions to load on server startup (built-ins followed by `extra_extensions`).
-    pub fn extension_specs(&self) -> Vec<ExtensionSpec> {
-        let mode = if self.install_extensions {
+    /// Resolve the single [`ExtensionInstallMode`] policy applied to all server extensions.
+    pub fn extension_install_mode(&self) -> ExtensionInstallMode {
+        if self.install_extensions {
             ExtensionInstallMode::ForceInstall
         } else {
             ExtensionInstallMode::LoadOnly
-        };
+        }
+    }
+
+    /// Ordered list of extensions to load on server startup (built-ins followed by `extra_extensions`).
+    ///
+    /// All extensions share the single [`Self::extension_install_mode`] policy.
+    pub fn extension_specs(&self) -> Vec<ExtensionSpec> {
+        let mode = self.extension_install_mode();
 
         let mut specs = Vec::with_capacity(4 + self.extra_extensions.len());
         if self.s3_secret.is_some() || self.cache_httpfs.is_some() {
@@ -556,7 +577,12 @@ impl ServerConfig {
         specs.push(ExtensionSpec::community("duck_schema").install_mode(mode));
         specs.push(ExtensionSpec::community("duckdb_object_storage").install_mode(mode));
         specs.push(ExtensionSpec::core("quack").install_mode(mode));
-        specs.extend(self.extra_extensions.iter().cloned());
+        specs.extend(
+            self.extra_extensions
+                .iter()
+                .cloned()
+                .map(|spec| spec.install_mode(mode)),
+        );
         specs
     }
 }
@@ -579,4 +605,84 @@ fn resolve_secret_value(
         return Ok(Some(trimmed));
     }
     Ok(None)
+}
+
+/// Parse a `--extra-extension` CLI value into a validated [`ExtensionSpec`].
+///
+/// Supported formats:
+/// - `<name>` or `core:<name>` -> core repository
+/// - `community:<name>` -> community repository (`FROM community`)
+/// - `<name>@<repository>` -> custom repository (`core` / `community` aliases also accepted)
+///
+/// The effective [`ExtensionInstallMode`] is applied uniformly by
+/// [`ServerConfig::extension_specs`].
+pub fn parse_extra_extension(raw: &str) -> Result<ExtensionSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("--extra-extension value must not be empty");
+    }
+
+    let spec = if let Some((name, repo)) = trimmed.split_once('@') {
+        match repo {
+            "core" => ExtensionSpec::core(name),
+            "community" => ExtensionSpec::community(name),
+            _ => ExtensionSpec::from_repository(name, repo),
+        }
+    } else if let Some((source, name)) = trimmed.split_once(':') {
+        match source {
+            "core" => ExtensionSpec::core(name),
+            "community" => ExtensionSpec::community(name),
+            _ => bail!(
+                "unknown extension source {source:?} in {raw:?}; expected \"core:<name>\", \"community:<name>\", \"<name>\", or \"<name>@<repository>\""
+            ),
+        }
+    } else {
+        ExtensionSpec::core(trimmed)
+    };
+
+    // Validate both the extension name and (if any) custom repository string.
+    install_and_load_sql(&spec).with_context(|| format!("invalid --extra-extension {raw:?}"))?;
+
+    Ok(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duckdb_util::ExtensionSource;
+
+    #[test]
+    fn extra_extension_cli_and_single_install_mode() {
+        let cli = CliArgs::try_parse_from([
+            "duckdb-objserver",
+            "--quack-token",
+            "secret",
+            "--install-extensions",
+            "--extra-extension",
+            "community:duckdb_query_flow",
+            "--extra-extension",
+            "httpfs",
+            "--extra-extension",
+            "my_ext@https://ext.example.com",
+        ])
+        .unwrap();
+
+        let specs = ServerConfig::from_cli(cli).unwrap().extension_specs();
+        assert!(specs
+            .iter()
+            .all(|s| s.install_mode == ExtensionInstallMode::ForceInstall));
+        assert!(specs.iter().any(|s| {
+            s.name == "duckdb_query_flow" && s.source == ExtensionSource::Community
+        }));
+        assert!(specs
+            .iter()
+            .any(|s| s.name == "httpfs" && s.source == ExtensionSource::Core));
+        assert!(specs.iter().any(|s| {
+            s.name == "my_ext"
+                && s.source == ExtensionSource::Repository("https://ext.example.com".to_owned())
+        }));
+
+        assert!(parse_extra_extension("unknown:ext").is_err());
+        assert!(parse_extra_extension("bad;sql").is_err());
+    }
 }
