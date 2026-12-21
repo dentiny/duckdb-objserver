@@ -8,7 +8,6 @@ pub mod schema;
 pub use async_client::{AsyncQuackClient, ConnectionMode, OnConnectHook, QuackPoolConfig};
 pub use client::QuackClient;
 pub use config::ClientConfig;
-#[cfg(feature = "chrono")]
 pub use de::parse_duckdb_timestamp;
 pub use params::SqlParam;
 pub use schema::{SchemaEvolveRequest, SchemaMigration, SchemaRollbackRequest, SchemaTarget};

@@ -14,13 +14,9 @@ categories = ["database", "command-line-utilities"]
 name = "duckdb-objclient"
 path = "src/main.rs"
 
-[features]
-default = []
-chrono = ["dep:chrono"]
-
 [dependencies]
 anyhow = { workspace = true }
-chrono = { workspace = true, optional = true }
+chrono = { workspace = true }
 clap = { workspace = true }
 duckdb-cli-wrapper = { workspace = true }
 duckdb-util = { workspace = true }

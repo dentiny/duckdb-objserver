@@ -1,5 +1,7 @@
 //! Serde deserializers for DuckDB `-json` output (`TIMESTAMPTZ` and `JSON` columns).
 
+use anyhow::{Context, Result};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 
 fn decode_json_value<'de, D: Deserializer<'de>>(d: D) -> Result<serde_json::Value, D::Error> {
@@ -32,11 +34,7 @@ pub fn deserialize_optional_json<'de, D: Deserializer<'de>, T: DeserializeOwned>
 }
 
 /// Parse a DuckDB `-json` `TIMESTAMPTZ` / `TIMESTAMP` string (or RFC 3339) into UTC.
-#[cfg(feature = "chrono")]
-pub fn parse_duckdb_timestamp(input: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-    use anyhow::Context;
-    use chrono::{DateTime, NaiveDateTime, Utc};
-
+pub fn parse_duckdb_timestamp(input: &str) -> Result<DateTime<Utc>> {
     let s = input.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Ok(dt.with_timezone(&Utc));
@@ -50,18 +48,14 @@ pub fn parse_duckdb_timestamp(input: &str) -> anyhow::Result<chrono::DateTime<ch
 }
 
 /// Deserialize a DuckDB `TIMESTAMPTZ` / `TIMESTAMP` column (or RFC 3339) into `DateTime<Utc>`.
-#[cfg(feature = "chrono")]
-pub fn deserialize_timestamp<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<chrono::DateTime<chrono::Utc>, D::Error> {
+pub fn deserialize_timestamp<'de, D: Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
     parse_duckdb_timestamp(&String::deserialize(d)?).map_err(serde::de::Error::custom)
 }
 
 /// Deserialize a nullable DuckDB `TIMESTAMPTZ` / `TIMESTAMP` column into `Option<DateTime<Utc>>`.
-#[cfg(feature = "chrono")]
 pub fn deserialize_optional_timestamp<'de, D: Deserializer<'de>>(
     d: D,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>, D::Error> {
+) -> Result<Option<DateTime<Utc>>, D::Error> {
     Option::<String>::deserialize(d)?
         .as_deref()
         .map(parse_duckdb_timestamp)
@@ -83,6 +77,14 @@ mod tests {
         extra: Option<serde_json::Value>,
     }
 
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct TsRow {
+        #[serde(deserialize_with = "crate::de::deserialize_timestamp")]
+        created_at: DateTime<Utc>,
+        #[serde(deserialize_with = "crate::de::deserialize_optional_timestamp")]
+        deleted_at: Option<DateTime<Utc>>,
+    }
+
     #[test]
     fn deserializes_native_and_stringified_json() {
         let native: JsonRow =
@@ -97,19 +99,8 @@ mod tests {
         assert_eq!(stringified.extra, None);
     }
 
-    #[cfg(feature = "chrono")]
     #[test]
     fn parses_and_deserializes_duckdb_timestamps() {
-        use chrono::{DateTime, Utc};
-
-        #[derive(Debug, PartialEq, Serialize, Deserialize)]
-        struct TsRow {
-            #[serde(deserialize_with = "crate::de::deserialize_timestamp")]
-            created_at: DateTime<Utc>,
-            #[serde(deserialize_with = "crate::de::deserialize_optional_timestamp")]
-            deleted_at: Option<DateTime<Utc>>,
-        }
-
         let expected = DateTime::parse_from_rfc3339("2026-12-20T23:15:00.123456Z")
             .unwrap()
             .with_timezone(&Utc);

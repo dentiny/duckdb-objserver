@@ -26,6 +26,6 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 chrono = { workspace = true }
-duckdb-objclient = { workspace = true, features = ["chrono"] }
+duckdb-objclient = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }
