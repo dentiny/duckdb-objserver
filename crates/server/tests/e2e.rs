@@ -698,13 +698,13 @@ async fn async_quack_client_timestamp_and_json_roundtrip() {
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct EventRow {
         id: i64,
-        #[serde(with = "duckdb_objclient::de::timestamp")]
+        #[serde(deserialize_with = "duckdb_objclient::de::deserialize_timestamp")]
         created_at: DateTime<Utc>,
-        #[serde(with = "duckdb_objclient::de::timestamp::option")]
+        #[serde(deserialize_with = "duckdb_objclient::de::deserialize_optional_timestamp")]
         finished_at: Option<DateTime<Utc>>,
-        #[serde(with = "duckdb_objclient::de::json")]
+        #[serde(deserialize_with = "duckdb_objclient::de::deserialize_json")]
         metadata: serde_json::Value,
-        #[serde(with = "duckdb_objclient::de::json::option")]
+        #[serde(deserialize_with = "duckdb_objclient::de::deserialize_optional_json")]
         extra: Option<serde_json::Value>,
     }
 

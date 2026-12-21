@@ -1,53 +1,34 @@
-//! Serde helpers for deserializing DuckDB `-json` output (`TIMESTAMPTZ` and `JSON` columns).
+//! Serde deserializers for DuckDB `-json` output (`TIMESTAMPTZ` and `JSON` columns).
 
-use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 
-/// Serde helpers for DuckDB `JSON` columns (accepts both native JSON values and
-/// JSON-encoded strings such as `CAST(col AS VARCHAR)`).
-pub mod json {
-    use super::*;
-
-    fn decode_value<'de, D: Deserializer<'de>>(d: D) -> Result<serde_json::Value, D::Error> {
-        match serde_json::Value::deserialize(d)? {
-            serde_json::Value::String(s) => {
-                Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)))
-            }
-            other => Ok(other),
+fn decode_json_value<'de, D: Deserializer<'de>>(d: D) -> Result<serde_json::Value, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => {
+            Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)))
         }
+        other => Ok(other),
     }
+}
 
-    pub fn serialize<S: Serializer, T: Serialize>(v: &T, s: S) -> Result<S::Ok, S::Error> {
-        v.serialize(s)
+/// Deserialize a DuckDB `JSON` column (native JSON value or JSON-encoded string) into `T`.
+pub fn deserialize_json<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    d: D,
+) -> Result<T, D::Error> {
+    serde_json::from_value(decode_json_value(d)?).map_err(serde::de::Error::custom)
+}
+
+/// Deserialize a nullable DuckDB `JSON` column into `Option<T>`.
+pub fn deserialize_optional_json<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    let v = decode_json_value(d)?;
+    if v.is_null() {
+        return Ok(None);
     }
-
-    pub fn deserialize<'de, D: Deserializer<'de>, T: DeserializeOwned>(
-        d: D,
-    ) -> Result<T, D::Error> {
-        serde_json::from_value(decode_value(d)?).map_err(serde::de::Error::custom)
-    }
-
-    pub mod option {
-        use super::*;
-
-        pub fn serialize<S: Serializer, T: Serialize>(
-            v: &Option<T>,
-            s: S,
-        ) -> Result<S::Ok, S::Error> {
-            v.serialize(s)
-        }
-
-        pub fn deserialize<'de, D: Deserializer<'de>, T: DeserializeOwned>(
-            d: D,
-        ) -> Result<Option<T>, D::Error> {
-            let v = decode_value(d)?;
-            if v.is_null() {
-                return Ok(None);
-            }
-            serde_json::from_value(v)
-                .map(Some)
-                .map_err(serde::de::Error::custom)
-        }
-    }
+    serde_json::from_value(v)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 /// Parse a DuckDB `-json` `TIMESTAMPTZ` / `TIMESTAMP` string (or RFC 3339) into UTC.
@@ -68,58 +49,42 @@ pub fn parse_duckdb_timestamp(input: &str) -> anyhow::Result<chrono::DateTime<ch
     Ok(naive.and_utc())
 }
 
-/// Serde helpers for `chrono::DateTime<chrono::Utc>` fields read from DuckDB
-/// `TIMESTAMPTZ` / `TIMESTAMP` columns (or standard RFC 3339 JSON).
+/// Deserialize a DuckDB `TIMESTAMPTZ` / `TIMESTAMP` column (or RFC 3339) into `DateTime<Utc>`.
 #[cfg(feature = "chrono")]
-pub mod timestamp {
-    use chrono::{DateTime, Utc};
+pub fn deserialize_timestamp<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<chrono::DateTime<chrono::Utc>, D::Error> {
+    parse_duckdb_timestamp(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+}
 
-    use super::*;
-
-    pub fn serialize<S: Serializer>(dt: &DateTime<Utc>, s: S) -> Result<S::Ok, S::Error> {
-        dt.serialize(s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
-        parse_duckdb_timestamp(&String::deserialize(d)?).map_err(serde::de::Error::custom)
-    }
-
-    pub mod option {
-        use super::*;
-
-        pub fn serialize<S: Serializer>(
-            dt: &Option<DateTime<Utc>>,
-            s: S,
-        ) -> Result<S::Ok, S::Error> {
-            dt.serialize(s)
-        }
-
-        pub fn deserialize<'de, D: Deserializer<'de>>(
-            d: D,
-        ) -> Result<Option<DateTime<Utc>>, D::Error> {
-            Option::<String>::deserialize(d)?
-                .as_deref()
-                .map(parse_duckdb_timestamp)
-                .transpose()
-                .map_err(serde::de::Error::custom)
-        }
-    }
+/// Deserialize a nullable DuckDB `TIMESTAMPTZ` / `TIMESTAMP` column into `Option<DateTime<Utc>>`.
+#[cfg(feature = "chrono")]
+pub fn deserialize_optional_timestamp<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .as_deref()
+        .map(parse_duckdb_timestamp)
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 #[cfg(test)]
 mod tests {
+    use serde::Serialize;
+
     use super::*;
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct JsonRow {
-        #[serde(with = "crate::de::json")]
+        #[serde(deserialize_with = "crate::de::deserialize_json")]
         meta: serde_json::Value,
-        #[serde(with = "crate::de::json::option")]
+        #[serde(deserialize_with = "crate::de::deserialize_optional_json")]
         extra: Option<serde_json::Value>,
     }
 
     #[test]
-    fn json_helper_accepts_native_and_stringified_values() {
+    fn deserializes_native_and_stringified_json() {
         let native: JsonRow =
             serde_json::from_value(serde_json::json!({"meta": {"a": 1}, "extra": [1, 2]})).unwrap();
         assert_eq!(native.meta, serde_json::json!({"a": 1}));
@@ -134,14 +99,14 @@ mod tests {
 
     #[cfg(feature = "chrono")]
     #[test]
-    fn parses_duckdb_and_rfc3339_timestamps() {
+    fn parses_and_deserializes_duckdb_timestamps() {
         use chrono::{DateTime, Utc};
 
         #[derive(Debug, PartialEq, Serialize, Deserialize)]
         struct TsRow {
-            #[serde(with = "crate::de::timestamp")]
+            #[serde(deserialize_with = "crate::de::deserialize_timestamp")]
             created_at: DateTime<Utc>,
-            #[serde(with = "crate::de::timestamp::option")]
+            #[serde(deserialize_with = "crate::de::deserialize_optional_timestamp")]
             deleted_at: Option<DateTime<Utc>>,
         }
 
