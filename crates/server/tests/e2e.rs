@@ -689,3 +689,126 @@ async fn async_quack_client_schema_version_and_apply_migrations() {
 
     client.close().await.expect("close client pool");
 }
+
+#[tokio::test]
+async fn async_quack_client_timestamp_and_json_roundtrip() {
+    use chrono::{DateTime, Utc};
+    use serde::Serialize;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct EventRow {
+        id: i64,
+        #[serde(with = "duckdb_objclient::de::timestamp")]
+        created_at: DateTime<Utc>,
+        #[serde(with = "duckdb_objclient::de::timestamp::option")]
+        finished_at: Option<DateTime<Utc>>,
+        #[serde(with = "duckdb_objclient::de::json")]
+        metadata: serde_json::Value,
+        #[serde(with = "duckdb_objclient::de::json::option")]
+        extra: Option<serde_json::Value>,
+    }
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let objfs_root = tmp.path().join("objfs");
+    let token = "e2e-ts-json-token";
+    let port = pick_free_port();
+
+    let server_cfg = build_server_config(port, objfs_root, token);
+    let _server = ObjServer::start(&server_cfg).expect("start ObjServer");
+
+    let client = AsyncQuackClient::connect(build_client_config(port, token))
+        .await
+        .expect("connect AsyncQuackClient");
+
+    client
+        .execute(
+            "CREATE TABLE objdb.main.events (
+                id INTEGER PRIMARY KEY,
+                created_at TIMESTAMPTZ NOT NULL,
+                finished_at TIMESTAMPTZ,
+                metadata JSON NOT NULL,
+                extra JSON
+            );",
+        )
+        .await
+        .expect("create events table");
+
+    let t1 = DateTime::parse_from_rfc3339("2026-12-20T23:15:00.123456Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t2 = DateTime::parse_from_rfc3339("2026-12-21T01:02:03Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    client
+        .execute_params(
+            "INSERT INTO objdb.main.events VALUES ($1, $2, $3, $4, $5);",
+            params![
+                1_i64,
+                t1,
+                Some(t2),
+                serde_json::json!({"team": "data", "tags": ["a", "b"]}),
+                Some(serde_json::json!({"retries": 2})),
+            ],
+        )
+        .await
+        .expect("insert event 1");
+
+    client
+        .execute_params(
+            "INSERT INTO objdb.main.events VALUES ($1, $2, $3, $4, $5);",
+            params![
+                2_i64,
+                t2,
+                None::<DateTime<Utc>>,
+                serde_json::json!({}),
+                None::<serde_json::Value>,
+            ],
+        )
+        .await
+        .expect("insert event 2");
+
+    let rows: Vec<EventRow> = client
+        .query_as_params(
+            "SELECT id, created_at, finished_at, metadata, extra \
+             FROM objdb.main.events WHERE created_at >= $1 ORDER BY id;",
+            params![t1],
+        )
+        .await
+        .expect("query events directly via query_as_params");
+
+    assert_eq!(
+        rows,
+        vec![
+            EventRow {
+                id: 1,
+                created_at: t1,
+                finished_at: Some(t2),
+                metadata: serde_json::json!({"team": "data", "tags": ["a", "b"]}),
+                extra: Some(serde_json::json!({"retries": 2})),
+            },
+            EventRow {
+                id: 2,
+                created_at: t2,
+                finished_at: None,
+                metadata: serde_json::json!({}),
+                extra: None,
+            },
+        ]
+    );
+
+    // Also verify stringified JSON projections (`CAST(... AS VARCHAR)`) deserialize identically.
+    let cast_row: Option<EventRow> = client
+        .query_optional_params(
+            "SELECT id, created_at, finished_at, \
+                    CAST(metadata AS VARCHAR) AS metadata, \
+                    CAST(extra AS VARCHAR) AS extra \
+             FROM objdb.main.events WHERE id = $1;",
+            params![1_i64],
+        )
+        .await
+        .expect("query cast-varchar json row");
+    assert_eq!(cast_row.as_ref(), Some(&rows[0]));
+
+    client.close().await.expect("close client pool");
+}
