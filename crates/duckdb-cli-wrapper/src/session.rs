@@ -20,7 +20,7 @@ pub struct DuckdbSessionConfig {
     pub duckdb_bin: PathBuf,
     /// Optional local database file path (`None` opens an in-memory database).
     pub database: Option<PathBuf>,
-    /// Optional custom DuckDB `extension_directory`.
+    /// Optional custom DuckDB extension directory (applied via `SET extension_directories`).
     pub extension_directory: Option<PathBuf>,
     /// Optional DuckDB `temp_directory` for spilling.
     pub temp_directory: Option<PathBuf>,
@@ -151,7 +151,10 @@ impl DuckdbSession {
                 .to_str()
                 .ok_or_else(|| Error::invalid_config("extension_directory must be valid UTF-8"))?;
             validate_no_control_chars(s, "extension_directory")?;
-            session.execute(&format!("SET extension_directory = {};", sql_literal(s)))?;
+            session.execute(&format!(
+                "SET extension_directories = [{}];",
+                sql_literal(s)
+            ))?;
         }
 
         if let Some(tmp_dir) = &config.temp_directory {
