@@ -1,12 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use duckdb_cli_wrapper::DuckdbSessionConfig;
+pub use duckdb_cli_wrapper::{
+    DuckdbResourceArgs, DuckdbSessionArgs as DuckdbArgs, LogLevel, QuackAuthArgs,
+};
 use duckdb_util::{ExtensionInstallMode, ExtensionSpec, QuackAttachConfig};
 use tracing::Level;
 
+use crate::async_client::{ConnectionMode, QuackPoolConfig};
 use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
 
 /// CLI arguments for `duckdb-objclient`.
@@ -130,34 +135,6 @@ impl SchemaRollbackArgs {
     }
 }
 
-/// DuckDB CLI process settings.
-#[derive(Args, Debug, Clone)]
-#[command(next_help_heading = "DuckDB")]
-pub struct DuckdbArgs {
-    /// Path to the installed `duckdb` CLI binary.
-    #[arg(long, default_value = "duckdb")]
-    pub duckdb_bin: PathBuf,
-
-    /// Optional DuckDB `extension_directory`.
-    #[arg(long)]
-    pub extension_dir: Option<PathBuf>,
-
-    /// Run `FORCE INSTALL` before `LOAD` for the `quack` extension (default is `LOAD` only).
-    #[arg(long, default_value_t = false)]
-    pub install_extensions: bool,
-}
-
-impl DuckdbArgs {
-    /// Convert into [`DuckdbSessionConfig`].
-    pub fn into_session_config(self) -> DuckdbSessionConfig {
-        let mut session = DuckdbSessionConfig::default().duckdb_bin(self.duckdb_bin);
-        if let Some(dir) = self.extension_dir {
-            session = session.extension_directory(dir);
-        }
-        session
-    }
-}
-
 /// Quack remote connection settings.
 #[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "Quack")]
@@ -170,17 +147,8 @@ pub struct QuackClientArgs {
     #[arg(long, default_value = "remote")]
     pub quack_alias: String,
 
-    /// Quack authentication token.
-    #[arg(long)]
-    pub quack_token: Option<String>,
-
-    /// File containing the Quack authentication token (e.g. mounted K8s Secret).
-    #[arg(long)]
-    pub quack_token_file: Option<PathBuf>,
-
-    /// Disable TLS for cluster-internal `ClusterIP` connections.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub quack_disable_ssl: bool,
+    #[command(flatten)]
+    pub auth: QuackAuthArgs,
 
     /// Route the full session to the remote server via `CONNECT <alias>;`.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -194,26 +162,75 @@ pub struct QuackClientArgs {
 impl QuackClientArgs {
     /// Resolve and validate [`QuackAttachConfig`].
     pub fn into_attach_config(self) -> Result<QuackAttachConfig> {
-        let token = resolve_secret_value(
-            "quack_token",
-            self.quack_token,
-            self.quack_token_file.as_deref(),
-        )?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "quack authentication token is required (--quack-token or --quack-token-file)"
-            )
-        })?;
-
+        let token = self.auth.resolve_token()?;
         let mut cfg = QuackAttachConfig::new(self.quack_endpoint, token)
             .with_alias(self.quack_alias)
-            .disable_ssl(self.quack_disable_ssl)
+            .disable_ssl(self.auth.quack_disable_ssl)
             .connect(self.quack_connect);
         if let Some(timeout) = self.quack_heartbeat_timeout {
             cfg = cfg.heartbeat_timeout(timeout);
         }
         cfg.validate()?;
         Ok(cfg)
+    }
+}
+
+/// Connection pool settings for [`AsyncQuackClient`](crate::AsyncQuackClient).
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+#[command(next_help_heading = "Quack Pool")]
+pub struct QuackPoolArgs {
+    /// Maximum number of concurrent `QuackClient` sessions maintained by the pool.
+    #[arg(long, default_value_t = 4)]
+    pub quack_pool_max_size: usize,
+
+    /// Optional timeout in seconds while waiting for a free session slot in the pool.
+    #[arg(long)]
+    pub quack_pool_acquire_timeout_secs: Option<u64>,
+
+    /// Whether to establish an initial session eagerly on connect or lazily on first use.
+    #[arg(long, value_enum, default_value_t = ConnectionModeArg::Eager)]
+    pub quack_pool_connection_mode: ConnectionModeArg,
+}
+
+impl Default for QuackPoolArgs {
+    fn default() -> Self {
+        Self {
+            quack_pool_max_size: 4,
+            quack_pool_acquire_timeout_secs: None,
+            quack_pool_connection_mode: ConnectionModeArg::Eager,
+        }
+    }
+}
+
+impl QuackPoolArgs {
+    /// Resolve and validate [`QuackPoolConfig`].
+    pub fn into_pool_config(self) -> Result<QuackPoolConfig> {
+        let mut cfg = QuackPoolConfig::default()
+            .with_max_size(self.quack_pool_max_size)
+            .with_connection_mode(self.quack_pool_connection_mode.into());
+        if let Some(secs) = self.quack_pool_acquire_timeout_secs {
+            if secs == 0 {
+                bail!("--quack-pool-acquire-timeout-secs must be >= 1");
+            }
+            cfg = cfg.with_acquire_timeout(Duration::from_secs(secs));
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionModeArg {
+    Eager,
+    Lazy,
+}
+
+impl From<ConnectionModeArg> for ConnectionMode {
+    fn from(value: ConnectionModeArg) -> Self {
+        match value {
+            ConnectionModeArg::Eager => Self::Eager,
+            ConnectionModeArg::Lazy => Self::Lazy,
+        }
     }
 }
 
@@ -252,27 +269,6 @@ pub struct ObservabilityArgs {
     /// Logging verbosity level (written to stderr so stdout remains clean JSON).
     #[arg(long, value_enum, default_value_t = LogLevel::Warn)]
     pub log_level: LogLevel,
-}
-
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogLevel {
-    Trace,
-    Debug,
-    Info,
-    Warn,
-    Error,
-}
-
-impl From<LogLevel> for Level {
-    fn from(value: LogLevel) -> Self {
-        match value {
-            LogLevel::Trace => Self::TRACE,
-            LogLevel::Debug => Self::DEBUG,
-            LogLevel::Info => Self::INFO,
-            LogLevel::Warn => Self::WARN,
-            LogLevel::Error => Self::ERROR,
-        }
-    }
 }
 
 /// Resolved, validated client configuration.
@@ -327,24 +323,4 @@ fn resolve_sql_input(
         label.replace('_', "-"),
         label.replace('_', "-")
     )
-}
-
-fn resolve_secret_value(
-    name: &str,
-    inline: Option<String>,
-    file_path: Option<&Path>,
-) -> Result<Option<String>> {
-    if let Some(val) = inline {
-        return Ok(Some(val));
-    }
-    if let Some(path) = file_path {
-        let contents = fs::read_to_string(path)
-            .with_context(|| format!("failed to read {name} file {}", path.display()))?;
-        let trimmed = contents.trim().to_owned();
-        if trimmed.is_empty() {
-            bail!("{name} file {} is empty", path.display());
-        }
-        return Ok(Some(trimmed));
-    }
-    Ok(None)
 }
