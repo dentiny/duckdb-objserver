@@ -1,5 +1,15 @@
 use anyhow::{bail, Result};
-use duckdb_util::{sql_literal, validate_no_control_chars, validate_non_empty};
+use duckdb_util::{quote_ident, sql_literal, validate_no_control_chars, validate_non_empty};
+
+/// Record of an applied migration persisted in `<catalog>._duck_schema.table_versions`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct AppliedMigration {
+    pub version: i64,
+    pub description: Option<String>,
+    pub roll_forward_sql: String,
+    pub rollback_sql: String,
+    pub status: String,
+}
 
 /// Target table managed by the `duck_schema` extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +56,49 @@ impl SchemaTarget {
         ))
     }
 
+    /// Render the query listing `APPLIED` migrations for this target from
+    /// `<catalog>._duck_schema.table_versions`, ordered by ascending version.
+    pub fn applied_migrations_sql(&self) -> Result<String> {
+        validate_non_empty(&self.target_table, "target_table")?;
+        validate_no_control_chars(&self.target_table, "target_table")?;
+
+        let versions_table = match self.catalog_name.as_deref() {
+            Some(catalog) => {
+                validate_non_empty(catalog, "catalog_name")?;
+                validate_no_control_chars(catalog, "catalog_name")?;
+                format!(
+                    "{}.{}.{}",
+                    quote_ident(catalog),
+                    quote_ident("_duck_schema"),
+                    quote_ident("table_versions")
+                )
+            }
+            None => format!(
+                "{}.{}",
+                quote_ident("_duck_schema"),
+                quote_ident("table_versions")
+            ),
+        };
+
+        let target_schema = match self.schema_name.as_deref() {
+            Some(schema) => {
+                validate_non_empty(schema, "schema_name")?;
+                validate_no_control_chars(schema, "schema_name")?;
+                schema
+            }
+            None => "main",
+        };
+
+        Ok(format!(
+            "SELECT version, description, roll_forward_sql, rollback_sql, status \
+             FROM {versions_table} \
+             WHERE target_schema = {} AND target_table = {} AND status = 'APPLIED' \
+             ORDER BY version ASC;",
+            sql_literal(target_schema),
+            sql_literal(&self.target_table),
+        ))
+    }
+
     /// Build a [`SchemaEvolveRequest`] for applying `migration` to this target.
     pub fn evolve_request(&self, migration: &SchemaMigration) -> SchemaEvolveRequest {
         SchemaEvolveRequest {
@@ -84,6 +137,24 @@ pub(crate) fn validate_migrations(migrations: &[SchemaMigration]) -> Result<()> 
         validate_non_empty(migration.name, "migration.name")?;
         validate_sql_non_empty(migration.roll_forward_sql, "migration.roll_forward_sql")?;
         validate_sql_non_empty(migration.rollback_sql, "migration.rollback_sql")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_applied_match(
+    existing: &AppliedMigration,
+    expected: &SchemaMigration,
+) -> Result<()> {
+    if existing.description.as_deref() != Some(expected.name)
+        || existing.roll_forward_sql != expected.roll_forward_sql
+        || existing.rollback_sql != expected.rollback_sql
+    {
+        bail!(
+            "schema migration {} mismatch: database has description {:?}, binary expects {:?}",
+            expected.version,
+            existing.description,
+            expected.name
+        );
     }
     Ok(())
 }

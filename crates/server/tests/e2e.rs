@@ -661,7 +661,7 @@ async fn async_quack_client_schema_version_and_apply_migrations() {
         0
     );
 
-    // Evolve to v2, then roll back 1 step.
+    // Evolve to v2, verify applied listing & mismatch rejection, then roll back 1 step.
     assert_eq!(
         client
             .apply_migrations(target.clone(), V2)
@@ -675,6 +675,33 @@ async fn async_quack_client_schema_version_and_apply_migrations() {
             .await
             .expect("version after v2"),
         2
+    );
+
+    let applied = client
+        .list_applied_migrations(target.clone())
+        .await
+        .expect("list applied migrations");
+    assert_eq!(applied.len(), 2);
+    assert_eq!(applied[0].version, 1);
+    assert_eq!(applied[1].version, 2);
+    assert_eq!(applied[1].description.as_deref(), Some("0002_add_note"));
+
+    static TAMPERED_V2: &[SchemaMigration] = &[
+        V1[0],
+        SchemaMigration {
+            version: 2,
+            name: "0002_add_note",
+            roll_forward_sql: "ALTER TABLE custom_ns.records ADD COLUMN note VARCHAR DEFAULT 'x';",
+            rollback_sql: "ALTER TABLE custom_ns.records DROP COLUMN note;",
+        },
+    ];
+    let mismatch = client
+        .apply_migrations(target.clone(), TAMPERED_V2)
+        .await
+        .expect_err("tampered migration must fail mismatch check");
+    assert!(
+        mismatch.to_string().contains("mismatch"),
+        "expected mismatch error, got: {mismatch}"
     );
 
     client
