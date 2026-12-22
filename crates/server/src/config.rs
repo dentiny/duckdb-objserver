@@ -73,6 +73,16 @@ pub struct DuckdbArgs {
     /// or `<name>@<repository>` (custom repository URL or alias).
     #[arg(long = "extra-extension", value_name = "SPEC")]
     pub extra_extensions: Vec<String>,
+
+    /// SQL statement(s) executed on startup after mounting the object-storage database
+    /// and before starting `quack_serve` (repeatable; runs after `--init-sql-file`).
+    #[arg(long = "init-sql", value_name = "SQL")]
+    pub init_sql: Vec<String>,
+
+    /// Path to a `.sql` file executed on startup after mounting the object-storage database
+    /// and before starting `quack_serve` (repeatable; runs before inline `--init-sql`).
+    #[arg(long = "init-sql-file", value_name = "PATH")]
+    pub init_sql_files: Vec<PathBuf>,
 }
 
 impl DuckdbArgs {
@@ -462,6 +472,7 @@ impl ServerConfig {
             .iter()
             .map(|raw| parse_extra_extension(raw))
             .collect::<Result<Vec<_>>>()?;
+        let init_sql = resolve_init_sql(&cli.duckdb.init_sql_files, &cli.duckdb.init_sql)?;
         let session = cli.duckdb.into_session_config();
         let quack = cli.quack.into_quack_config()?;
         let cache_httpfs = cli.cache_httpfs.into_cache_policy()?;
@@ -515,7 +526,7 @@ impl ServerConfig {
             mount,
             quack,
             extra_extensions,
-            init_sql: Vec::new(),
+            init_sql,
             metric_queries: Vec::new(),
         })
     }
@@ -646,6 +657,26 @@ pub fn parse_extra_extension(raw: &str) -> Result<ExtensionSpec> {
     Ok(spec)
 }
 
+fn resolve_init_sql(files: &[PathBuf], inline: &[String]) -> Result<Vec<String>> {
+    let mut statements = Vec::with_capacity(files.len() + inline.len());
+    for path in files {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("failed to read --init-sql-file {}", path.display()))?;
+        let trimmed = contents.trim();
+        if !trimmed.is_empty() {
+            statements.push(trimmed.to_owned());
+        }
+    }
+    for sql in inline {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            bail!("--init-sql value must not be empty");
+        }
+        statements.push(trimmed.to_owned());
+    }
+    Ok(statements)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,5 +715,59 @@ mod tests {
 
         assert!(parse_extra_extension("unknown:ext").is_err());
         assert!(parse_extra_extension("bad;sql").is_err());
+    }
+
+    #[test]
+    fn init_sql_cli_inline_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql_file = dir.path().join("init.sql");
+        let empty_file = dir.path().join("empty.sql");
+        fs::write(&sql_file, "  CALL enable_logging('Quack');\n").unwrap();
+        fs::write(&empty_file, "   \n\t  ").unwrap();
+
+        let cli = CliArgs::try_parse_from([
+            "duckdb-objserver",
+            "--quack-token",
+            "secret",
+            "--init-sql",
+            "SET query_flow_mode = 'off';",
+            "--init-sql-file",
+            sql_file.to_str().unwrap(),
+            "--init-sql-file",
+            empty_file.to_str().unwrap(),
+            "--init-sql",
+            "  PRAGMA threads=4;  ",
+        ])
+        .unwrap();
+
+        let cfg = ServerConfig::from_cli(cli).unwrap();
+        assert_eq!(
+            cfg.init_sql,
+            vec![
+                "CALL enable_logging('Quack');",
+                "SET query_flow_mode = 'off';",
+                "PRAGMA threads=4;",
+            ]
+        );
+
+        let missing = CliArgs::try_parse_from([
+            "duckdb-objserver",
+            "--quack-token",
+            "secret",
+            "--init-sql-file",
+            dir.path().join("missing.sql").to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(ServerConfig::from_cli(missing).is_err());
+
+        let blank = CliArgs::try_parse_from([
+            "duckdb-objserver",
+            "--quack-token",
+            "secret",
+            "--init-sql",
+            "   ",
+        ])
+        .unwrap();
+        assert!(ServerConfig::from_cli(blank).is_err());
     }
 }
