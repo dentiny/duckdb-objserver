@@ -16,7 +16,7 @@ use crate::admin;
 use crate::config::ServerConfig;
 use crate::metrics::{
     default_metric_queries, MetricQuery, DATABASES_SQL, LOADED_EXTENSIONS_SQL, MEMORY_SQL,
-    TEMPORARY_FILES_SQL,
+    QUACK_ACTIVE_CONNECTIONS_SQL, TEMPORARY_FILES_SQL,
 };
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -143,6 +143,11 @@ impl ObjServer {
             .context("failed to poll duckdb process status")
     }
 
+    /// Return `true` if the underlying `duckdb` child process is still running.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.session.as_mut(), Some(session) if session.is_alive())
+    }
+
     /// Run a lightweight `SELECT 1;` health check against the DuckDB session.
     pub fn health_check(&mut self) -> Result<Value> {
         self.session_mut()?
@@ -200,6 +205,11 @@ impl ObjServer {
     /// Collect attached DuckDB databases metadata as JSON.
     pub fn collect_databases(&mut self) -> Value {
         json!({ "databases": self.query_stats(DATABASES_SQL) })
+    }
+
+    /// Collect active Quack client connections metadata as JSON.
+    pub fn collect_connections(&mut self) -> Value {
+        json!({ "connections": self.query_stats(QUACK_ACTIVE_CONNECTIONS_SQL) })
     }
 
     /// Run `CHECKPOINT` on the attached object-storage database.
@@ -297,6 +307,10 @@ impl ManagedObjServer {
         let duckdb_version = server.duckdb_version().clone();
         let quack_info = server.quack_info().clone();
         let shared = Arc::new(Mutex::new(Some(server)));
+        let admin_state = Arc::new(admin::AdminState::new(
+            duckdb_version.as_str(),
+            &quack_info.listen_uri,
+        ));
 
         let (admin_addr, admin_handle) = if let Some(addr) = admin_addr_cfg {
             let listener = TcpListener::bind(addr)
@@ -305,8 +319,15 @@ impl ManagedObjServer {
             let bound = listener
                 .local_addr()
                 .context("failed to read bound admin HTTP address")?;
-            tracing::info!(addr = %bound, "admin HTTP server listening (/healthz, /metrics)");
-            let handle = tokio::spawn(admin::serve(listener, Arc::clone(&shared)));
+            tracing::info!(
+                addr = %bound,
+                "admin HTTP server listening (/livez, /healthz, /metrics)"
+            );
+            let handle = tokio::spawn(admin::serve_with_state(
+                listener,
+                Arc::clone(&shared),
+                Arc::clone(&admin_state),
+            ));
             (Some(bound), Some(handle))
         } else {
             (None, None)
@@ -315,6 +336,7 @@ impl ManagedObjServer {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let supervisor = tokio::spawn(supervise_server(
             shared,
+            admin_state,
             admin_handle,
             checkpoint_interval,
             shutdown_rx,
@@ -396,8 +418,17 @@ impl Drop for ManagedObjServer {
     }
 }
 
+struct CheckpointingGuard<'a>(&'a admin::AdminState);
+
+impl Drop for CheckpointingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_checkpointing(false);
+    }
+}
+
 async fn supervise_server(
     shared: Arc<Mutex<Option<ObjServer>>>,
+    admin_state: Arc<admin::AdminState>,
     admin_handle: Option<JoinHandle<()>>,
     checkpoint_interval: Option<Duration>,
     mut shutdown_rx: oneshot::Receiver<()>,
@@ -421,25 +452,45 @@ async fn supervise_server(
                 break Ok(());
             }
             _ = poll.tick() => {
-                let exited = {
+                let (exited, alive) = {
                     let mut guard = shared.lock().expect("server mutex poisoned");
                     match guard.as_mut() {
-                        Some(srv) => srv.try_wait()?,
-                        None => None,
+                        Some(srv) => {
+                            let exited = srv.try_wait()?;
+                            let alive = exited.is_none() && srv.is_alive();
+                            (exited, alive)
+                        }
+                        None => (None, false),
                     }
                 };
                 if let Some(status) = exited {
+                    admin_state.set_alive(false);
                     break Err(anyhow::anyhow!(
                         "duckdb process exited unexpectedly with status {status}"
+                    ));
+                }
+                if !alive {
+                    admin_state.set_alive(false);
+                    break Err(anyhow::anyhow!(
+                        "duckdb process exited unexpectedly"
                     ));
                 }
             }
             _ = next_checkpoint_tick(checkpoint_timer.as_mut()) => {
                 let shared_for_cp = Arc::clone(&shared);
+                let state_for_cp = Arc::clone(&admin_state);
                 let cp_res = tokio::task::spawn_blocking(move || {
                     let mut guard = shared_for_cp.lock().expect("server mutex poisoned");
                     match guard.as_mut() {
-                        Some(srv) => srv.checkpoint(),
+                        Some(srv) => {
+                            state_for_cp.set_checkpointing(true);
+                            let _cp_guard = CheckpointingGuard(&state_for_cp);
+                            let res = srv.checkpoint();
+                            if res.is_err() && !srv.is_alive() {
+                                state_for_cp.set_alive(false);
+                            }
+                            res
+                        }
                         None => Ok(()),
                     }
                 })
@@ -453,6 +504,8 @@ async fn supervise_server(
             }
         }
     };
+
+    admin_state.set_alive(false);
 
     if let Some(handle) = admin_handle {
         handle.abort();

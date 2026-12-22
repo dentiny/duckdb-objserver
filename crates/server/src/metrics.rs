@@ -24,6 +24,7 @@ pub const LOADED_EXTENSIONS_SQL: &str =
      FROM duckdb_extensions() WHERE loaded ORDER BY extension_name;";
 pub const DATABASES_SQL: &str = "SELECT database_name, path, type, readonly, internal \
      FROM duckdb_databases() ORDER BY database_name;";
+pub const QUACK_ACTIVE_CONNECTIONS_SQL: &str = "SELECT * FROM quack_active_connections();";
 
 struct ExtensionMetricQuery {
     extension: &'static str,
@@ -47,6 +48,11 @@ const EXTENSION_METRIC_QUERIES: &[ExtensionMetricQuery] = &[
         extension: "cache_httpfs",
         name: "cache_httpfs_stats",
         sql: "SELECT * FROM cache_httpfs_cache_access_info_query();",
+    },
+    ExtensionMetricQuery {
+        extension: "quack",
+        name: "quack_active_connections",
+        sql: QUACK_ACTIVE_CONNECTIONS_SQL,
     },
 ];
 
