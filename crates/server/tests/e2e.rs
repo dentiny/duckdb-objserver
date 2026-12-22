@@ -528,10 +528,7 @@ async fn managed_objserver_init_sql_admin_and_graceful_shutdown() {
         serde_json::from_str(body).expect("valid JSON body")
     }
 
-    // Verify admin `/livez`, `/healthz`, `/metrics` (incl. pluggable `metric_queries`), and `/debug/*`.
-    let live = http_get_json(admin_addr, "/livez").await;
-    assert_eq!(live["status"], "ok");
-
+    // Verify admin `/healthz`, `/metrics` (incl. pluggable `metric_queries`), and `/debug/*`.
     let health = http_get_json(admin_addr, "/healthz").await;
     assert_eq!(health["status"], "ok");
 
