@@ -16,7 +16,7 @@ use crate::admin;
 use crate::config::ServerConfig;
 use crate::metrics::{
     default_metric_queries, MetricQuery, DATABASES_SQL, LOADED_EXTENSIONS_SQL, MEMORY_SQL,
-    TEMPORARY_FILES_SQL,
+    QUACK_ACTIVE_CONNECTIONS_SQL, TEMPORARY_FILES_SQL,
 };
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -200,6 +200,11 @@ impl ObjServer {
     /// Collect attached DuckDB databases metadata as JSON.
     pub fn collect_databases(&mut self) -> Value {
         json!({ "databases": self.query_stats(DATABASES_SQL) })
+    }
+
+    /// Collect active Quack client connections metadata as JSON.
+    pub fn collect_connections(&mut self) -> Value {
+        json!({ "connections": self.query_stats(QUACK_ACTIVE_CONNECTIONS_SQL) })
     }
 
     /// Run `CHECKPOINT` on the attached object-storage database.

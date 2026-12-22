@@ -534,6 +534,10 @@ async fn managed_objserver_init_sql_admin_and_graceful_shutdown() {
 
     let metrics = http_get_json(admin_addr, "/metrics").await;
     assert!(metrics["memory"].is_array(), "metrics.memory: {metrics}");
+    assert!(
+        metrics["quack_active_connections"].is_array(),
+        "metrics.quack_active_connections: {metrics}"
+    );
     let custom_cnt = &metrics["custom"]["boot_items_count"][0]["cnt"];
     assert!(
         custom_cnt == 1 || custom_cnt == "1",
@@ -564,6 +568,9 @@ async fn managed_objserver_init_sql_admin_and_graceful_shutdown() {
         .filter_map(|d| d["database_name"].as_str())
         .collect();
     assert!(db_names.contains(&"objdb"), "databases: {db_names:?}");
+
+    let debug_conns = http_get_json(admin_addr, "/debug/connections").await;
+    assert!(debug_conns["connections"].is_array());
 
     // Verify `init_sql` already ran before `quack_serve` accepted connections.
     let client = AsyncQuackClient::connect_with_pool(

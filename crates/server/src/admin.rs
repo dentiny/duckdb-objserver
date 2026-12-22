@@ -7,7 +7,8 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::runner::ObjServer;
 
 /// Serve minimal read-only HTTP/1.1 observability endpoints on `listener`:
-/// `/healthz`, `/metrics`, `/debug/memory`, `/debug/extensions`, and `/debug/databases`.
+/// `/healthz`, `/metrics`, `/debug/memory`, `/debug/extensions`,
+/// `/debug/databases`, and `/debug/connections`.
 pub async fn serve(listener: TcpListener, server: Arc<Mutex<Option<ObjServer>>>) {
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -82,6 +83,9 @@ async fn handle_connection(
         }
         ("GET", "/debug/databases") => {
             dispatch_collector(server, ObjServer::collect_databases).await
+        }
+        ("GET", "/debug/connections") => {
+            dispatch_collector(server, ObjServer::collect_connections).await
         }
         _ => ("404 Not Found", json!({ "error": "not found" }).to_string()),
     };
