@@ -1,11 +1,12 @@
 use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, ValueEnum};
-use duckdb_cli_wrapper::{DuckdbSessionArgs, DuckdbSessionConfig};
+pub use duckdb_cli_wrapper::{DuckdbResourceArgs, LogLevel, QuackAuthArgs};
+use duckdb_cli_wrapper::{resolve_secret_value, DuckdbSessionArgs, DuckdbSessionConfig};
 use duckdb_util::{
     install_and_load_sql, CachePolicy, ExtensionInstallMode, ExtensionSpec, ObjectFsBackend,
     ObjectStorageMount, ObjfsCacheConfig, QuackServeConfig, S3Credentials, S3SecretConfig,
@@ -83,36 +84,17 @@ pub struct QuackArgs {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub quack_allow_other_hostname: bool,
 
-    /// Disable TLS on `quack_serve` (default `true` for cluster-internal ClusterIP).
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub quack_disable_ssl: bool,
-
-    /// Quack authentication token.
-    #[arg(long)]
-    pub quack_token: Option<String>,
-
-    /// File containing the Quack authentication token (e.g. mounted K8s Secret).
-    #[arg(long)]
-    pub quack_token_file: Option<PathBuf>,
+    #[command(flatten)]
+    pub auth: QuackAuthArgs,
 }
 
 impl QuackArgs {
     /// Resolve and validate [`QuackServeConfig`].
     pub fn into_quack_config(self) -> Result<QuackServeConfig> {
-        let token = resolve_secret_value(
-            "quack_token",
-            self.quack_token,
-            self.quack_token_file.as_deref(),
-        )?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "quack authentication token is required (--quack-token or --quack-token-file)"
-            )
-        })?;
-
+        let token = self.auth.resolve_token()?;
         let quack = QuackServeConfig::new(self.quack_listen_uri, token)
             .allow_other_hostname(self.quack_allow_other_hostname)
-            .disable_ssl(self.quack_disable_ssl);
+            .disable_ssl(self.auth.quack_disable_ssl);
         quack.validate()?;
         Ok(quack)
     }
@@ -235,7 +217,7 @@ impl S3Args {
             S3AuthMode::Static => {
                 let access_key_id = resolve_secret_value(
                     "s3_access_key_id",
-                    self.s3_access_key_id,
+                    self.s3_access_key_id.as_deref(),
                     self.s3_access_key_id_file.as_deref(),
                 )?
                 .ok_or_else(|| {
@@ -245,7 +227,7 @@ impl S3Args {
                 })?;
                 let secret_access_key = resolve_secret_value(
                     "s3_secret_access_key",
-                    self.s3_secret_access_key,
+                    self.s3_secret_access_key.as_deref(),
                     self.s3_secret_access_key_file.as_deref(),
                 )?
                 .ok_or_else(|| {
@@ -255,7 +237,7 @@ impl S3Args {
                 })?;
                 let session_token = resolve_secret_value(
                     "s3_session_token",
-                    self.s3_session_token,
+                    self.s3_session_token.as_deref(),
                     self.s3_session_token_file.as_deref(),
                 )?;
                 S3Credentials::Static {
@@ -347,27 +329,6 @@ pub struct ObservabilityArgs {
     /// Optional admin HTTP listen address serving `/healthz` and `/metrics` (e.g. "0.0.0.0:9495").
     #[arg(long)]
     pub admin_listen_addr: Option<SocketAddr>,
-}
-
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogLevel {
-    Trace,
-    Debug,
-    Info,
-    Warn,
-    Error,
-}
-
-impl From<LogLevel> for Level {
-    fn from(value: LogLevel) -> Self {
-        match value {
-            LogLevel::Trace => Self::TRACE,
-            LogLevel::Debug => Self::DEBUG,
-            LogLevel::Info => Self::INFO,
-            LogLevel::Warn => Self::WARN,
-            LogLevel::Error => Self::ERROR,
-        }
-    }
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -562,26 +523,6 @@ impl ServerConfig {
         );
         specs
     }
-}
-
-fn resolve_secret_value(
-    name: &str,
-    inline: Option<String>,
-    file_path: Option<&Path>,
-) -> Result<Option<String>> {
-    if let Some(val) = inline {
-        return Ok(Some(val));
-    }
-    if let Some(path) = file_path {
-        let contents = fs::read_to_string(path)
-            .with_context(|| format!("failed to read {name} file {}", path.display()))?;
-        let trimmed = contents.trim().to_owned();
-        if trimmed.is_empty() {
-            bail!("{name} file {} is empty", path.display());
-        }
-        return Ok(Some(trimmed));
-    }
-    Ok(None)
 }
 
 /// Parse a `--extra-extension` CLI value into a validated [`ExtensionSpec`].

@@ -5,7 +5,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use duckdb_cli_wrapper::DuckdbSessionConfig;
-pub use duckdb_cli_wrapper::DuckdbSessionArgs as DuckdbArgs;
+pub use duckdb_cli_wrapper::{
+    DuckdbResourceArgs, DuckdbSessionArgs as DuckdbArgs, LogLevel, QuackAuthArgs,
+};
 use duckdb_util::{ExtensionInstallMode, ExtensionSpec, QuackAttachConfig};
 use tracing::Level;
 
@@ -145,17 +147,8 @@ pub struct QuackClientArgs {
     #[arg(long, default_value = "remote")]
     pub quack_alias: String,
 
-    /// Quack authentication token.
-    #[arg(long)]
-    pub quack_token: Option<String>,
-
-    /// File containing the Quack authentication token (e.g. mounted K8s Secret).
-    #[arg(long)]
-    pub quack_token_file: Option<PathBuf>,
-
-    /// Disable TLS for cluster-internal `ClusterIP` connections.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub quack_disable_ssl: bool,
+    #[command(flatten)]
+    pub auth: QuackAuthArgs,
 
     /// Route the full session to the remote server via `CONNECT <alias>;`.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -169,20 +162,10 @@ pub struct QuackClientArgs {
 impl QuackClientArgs {
     /// Resolve and validate [`QuackAttachConfig`].
     pub fn into_attach_config(self) -> Result<QuackAttachConfig> {
-        let token = resolve_secret_value(
-            "quack_token",
-            self.quack_token,
-            self.quack_token_file.as_deref(),
-        )?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "quack authentication token is required (--quack-token or --quack-token-file)"
-            )
-        })?;
-
+        let token = self.auth.resolve_token()?;
         let mut cfg = QuackAttachConfig::new(self.quack_endpoint, token)
             .with_alias(self.quack_alias)
-            .disable_ssl(self.quack_disable_ssl)
+            .disable_ssl(self.auth.quack_disable_ssl)
             .connect(self.quack_connect);
         if let Some(timeout) = self.quack_heartbeat_timeout {
             cfg = cfg.heartbeat_timeout(timeout);
@@ -288,27 +271,6 @@ pub struct ObservabilityArgs {
     pub log_level: LogLevel,
 }
 
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogLevel {
-    Trace,
-    Debug,
-    Info,
-    Warn,
-    Error,
-}
-
-impl From<LogLevel> for Level {
-    fn from(value: LogLevel) -> Self {
-        match value {
-            LogLevel::Trace => Self::TRACE,
-            LogLevel::Debug => Self::DEBUG,
-            LogLevel::Info => Self::INFO,
-            LogLevel::Warn => Self::WARN,
-            LogLevel::Error => Self::ERROR,
-        }
-    }
-}
-
 /// Resolved, validated client configuration.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -361,24 +323,4 @@ fn resolve_sql_input(
         label.replace('_', "-"),
         label.replace('_', "-")
     )
-}
-
-fn resolve_secret_value(
-    name: &str,
-    inline: Option<String>,
-    file_path: Option<&Path>,
-) -> Result<Option<String>> {
-    if let Some(val) = inline {
-        return Ok(Some(val));
-    }
-    if let Some(path) = file_path {
-        let contents = fs::read_to_string(path)
-            .with_context(|| format!("failed to read {name} file {}", path.display()))?;
-        let trimmed = contents.trim().to_owned();
-        if trimmed.is_empty() {
-            bail!("{name} file {} is empty", path.display());
-        }
-        return Ok(Some(trimmed));
-    }
-    Ok(None)
 }
