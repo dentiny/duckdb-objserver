@@ -10,4 +10,6 @@ pub use client::QuackClient;
 pub use config::ClientConfig;
 pub use de::parse_duckdb_timestamp;
 pub use params::{Separated, SqlBuilder, SqlParam};
-pub use schema::{SchemaEvolveRequest, SchemaMigration, SchemaRollbackRequest, SchemaTarget};
+pub use schema::{
+    AppliedMigration, SchemaEvolveRequest, SchemaMigration, SchemaRollbackRequest, SchemaTarget,
+};

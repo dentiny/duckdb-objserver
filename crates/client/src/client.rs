@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result};
 use duckdb_cli_wrapper::{
     ensure_version_compatible, query_duckdb_version, DuckdbSession, DuckdbVersion,
@@ -8,7 +10,8 @@ use serde::de::DeserializeOwned;
 use crate::config::ClientConfig;
 use crate::params::{build_prepared_statements, SqlParam};
 use crate::schema::{
-    validate_migrations, SchemaEvolveRequest, SchemaMigration, SchemaRollbackRequest, SchemaTarget,
+    validate_migrations, verify_applied_match, AppliedMigration, SchemaEvolveRequest,
+    SchemaMigration, SchemaRollbackRequest, SchemaTarget,
 };
 
 /// A managed client connection to a `duckdb-objserver` instance over the `quack` protocol.
@@ -208,12 +211,31 @@ impl QuackClient {
         Ok(row.map_or(0, |r| r.current_version))
     }
 
-    /// Apply all migrations newer than [`Self::schema_version`] to `target` via
-    /// `duck_schema_evolve`, returning the number of newly applied migrations.
+    /// List all `APPLIED` migrations recorded in `<catalog>._duck_schema.table_versions`
+    /// for `target`, ordered by ascending version.
+    ///
+    /// Returns an empty `Vec` when no migrations have been applied yet.
+    pub fn list_applied_migrations(
+        &mut self,
+        target: &SchemaTarget,
+    ) -> Result<Vec<AppliedMigration>> {
+        if self.schema_version(target)? == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = target.applied_migrations_sql()?;
+        self.query_as(&sql)
+            .context("failed to query _duck_schema.table_versions")
+    }
+
+    /// Apply all pending migrations to `target` via `duck_schema_evolve`, verifying that
+    /// every already-applied migration matches the caller's definitions (name,
+    /// `roll_forward_sql`, and `rollback_sql`).
+    ///
+    /// Returns the number of newly applied migrations.
     ///
     /// Safe for concurrent startup across multiple replicas: if a peer advances
-    /// the target to the same version first, this method detects the updated
-    /// version and continues cleanly.
+    /// the target to the same version first, this method re-reads the applied
+    /// record, verifies it matches, and continues cleanly.
     pub fn apply_migrations(
         &mut self,
         target: &SchemaTarget,
@@ -221,18 +243,38 @@ impl QuackClient {
     ) -> Result<usize> {
         validate_migrations(migrations)?;
 
-        let mut current = self.schema_version(target)?;
-        let mut applied = 0;
+        let applied_list = self.list_applied_migrations(target)?;
+        let applied: BTreeMap<i64, AppliedMigration> = applied_list
+            .into_iter()
+            .map(|entry| (entry.version, entry))
+            .collect();
+
+        if let (Some(&max_applied), Some(max_known)) =
+            (applied.keys().next_back(), migrations.last())
+        {
+            if max_applied > max_known.version {
+                tracing::warn!(
+                    table = %target.target_table,
+                    max_applied,
+                    max_known = max_known.version,
+                    "database schema version is newer than this binary; continuing"
+                );
+            }
+        }
+
+        let mut newly_applied = 0;
 
         for migration in migrations {
-            if migration.version <= current {
+            if let Some(existing) = applied.get(&migration.version) {
+                verify_applied_match(existing, migration)?;
                 continue;
             }
+
             let req = target.evolve_request(migration);
             if let Err(err) = self.schema_evolve(&req) {
-                if let Ok(latest) = self.schema_version(target) {
-                    current = latest;
-                    if current >= migration.version {
+                if let Ok(refreshed) = self.list_applied_migrations(target) {
+                    if let Some(peer) = refreshed.iter().find(|m| m.version == migration.version) {
+                        verify_applied_match(peer, migration)?;
                         tracing::info!(
                             table = %target.target_table,
                             version = migration.version,
@@ -249,11 +291,10 @@ impl QuackClient {
                     )
                 });
             }
-            current = migration.version;
-            applied += 1;
+            newly_applied += 1;
         }
 
-        Ok(applied)
+        Ok(newly_applied)
     }
 
     /// Apply a versioned schema evolution using the `duck_schema` extension.
