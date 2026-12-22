@@ -123,7 +123,7 @@ impl QuackPoolConfig {
         self
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.max_size == 0 {
             bail!("QuackPoolConfig::max_size must be >= 1");
         }

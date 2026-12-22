@@ -1,12 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use duckdb_cli_wrapper::DuckdbSessionConfig;
+pub use duckdb_cli_wrapper::DuckdbSessionArgs as DuckdbArgs;
 use duckdb_util::{ExtensionInstallMode, ExtensionSpec, QuackAttachConfig};
 use tracing::Level;
 
+use crate::async_client::{ConnectionMode, QuackPoolConfig};
 use crate::schema::{SchemaEvolveRequest, SchemaRollbackRequest};
 
 /// CLI arguments for `duckdb-objclient`.
@@ -130,34 +133,6 @@ impl SchemaRollbackArgs {
     }
 }
 
-/// DuckDB CLI process settings.
-#[derive(Args, Debug, Clone)]
-#[command(next_help_heading = "DuckDB")]
-pub struct DuckdbArgs {
-    /// Path to the installed `duckdb` CLI binary.
-    #[arg(long, default_value = "duckdb")]
-    pub duckdb_bin: PathBuf,
-
-    /// Optional DuckDB `extension_directory`.
-    #[arg(long)]
-    pub extension_dir: Option<PathBuf>,
-
-    /// Run `FORCE INSTALL` before `LOAD` for the `quack` extension (default is `LOAD` only).
-    #[arg(long, default_value_t = false)]
-    pub install_extensions: bool,
-}
-
-impl DuckdbArgs {
-    /// Convert into [`DuckdbSessionConfig`].
-    pub fn into_session_config(self) -> DuckdbSessionConfig {
-        let mut session = DuckdbSessionConfig::default().duckdb_bin(self.duckdb_bin);
-        if let Some(dir) = self.extension_dir {
-            session = session.extension_directory(dir);
-        }
-        session
-    }
-}
-
 /// Quack remote connection settings.
 #[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "Quack")]
@@ -214,6 +189,65 @@ impl QuackClientArgs {
         }
         cfg.validate()?;
         Ok(cfg)
+    }
+}
+
+/// Connection pool settings for [`AsyncQuackClient`](crate::AsyncQuackClient).
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+#[command(next_help_heading = "Quack Pool")]
+pub struct QuackPoolArgs {
+    /// Maximum number of concurrent `QuackClient` sessions maintained by the pool.
+    #[arg(long, default_value_t = 4)]
+    pub quack_pool_max_size: usize,
+
+    /// Optional timeout in seconds while waiting for a free session slot in the pool.
+    #[arg(long)]
+    pub quack_pool_acquire_timeout_secs: Option<u64>,
+
+    /// Whether to establish an initial session eagerly on connect or lazily on first use.
+    #[arg(long, value_enum, default_value_t = ConnectionModeArg::Eager)]
+    pub quack_pool_connection_mode: ConnectionModeArg,
+}
+
+impl Default for QuackPoolArgs {
+    fn default() -> Self {
+        Self {
+            quack_pool_max_size: 4,
+            quack_pool_acquire_timeout_secs: None,
+            quack_pool_connection_mode: ConnectionModeArg::Eager,
+        }
+    }
+}
+
+impl QuackPoolArgs {
+    /// Resolve and validate [`QuackPoolConfig`].
+    pub fn into_pool_config(self) -> Result<QuackPoolConfig> {
+        let mut cfg = QuackPoolConfig::default()
+            .with_max_size(self.quack_pool_max_size)
+            .with_connection_mode(self.quack_pool_connection_mode.into());
+        if let Some(secs) = self.quack_pool_acquire_timeout_secs {
+            if secs == 0 {
+                bail!("--quack-pool-acquire-timeout-secs must be >= 1");
+            }
+            cfg = cfg.with_acquire_timeout(Duration::from_secs(secs));
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionModeArg {
+    Eager,
+    Lazy,
+}
+
+impl From<ConnectionModeArg> for ConnectionMode {
+    fn from(value: ConnectionModeArg) -> Self {
+        match value {
+            ConnectionModeArg::Eager => Self::Eager,
+            ConnectionModeArg::Lazy => Self::Lazy,
+        }
     }
 }
 

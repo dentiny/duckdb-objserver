@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
-duckdb-cli-wrapper = { workspace = true }
+duckdb-cli-wrapper = { workspace = true, features = ["clap"] }
 duckdb-util = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

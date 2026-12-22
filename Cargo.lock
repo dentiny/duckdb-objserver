@@ -142,6 +142,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 name = "duckdb-cli-wrapper"
 version = "0.3.2"
 dependencies = [
+ "clap",
  "duckdb-util",
  "serde",
  "serde_json",

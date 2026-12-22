@@ -10,7 +10,12 @@ description = "Managed Rust session wrapper around an installed DuckDB CLI binar
 keywords = ["duckdb", "cli", "sql", "database"]
 categories = ["database"]
 
+[features]
+default = []
+clap = ["dep:clap"]
+
 [dependencies]
+clap = { workspace = true, optional = true }
 duckdb-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

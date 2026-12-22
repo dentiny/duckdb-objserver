@@ -1,10 +1,14 @@
 //! Managed Rust session wrapper around an installed DuckDB CLI binary (`v2.0.1+`).
 
+#[cfg(feature = "clap")]
+pub mod args;
 pub mod error;
 pub mod error_struct;
 pub mod session;
 pub mod version;
 
+#[cfg(feature = "clap")]
+pub use args::DuckdbSessionArgs;
 pub use duckdb_util;
 pub use error::{Error, Result};
 pub use error_struct::{ErrorStatus, ErrorStruct};

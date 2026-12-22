@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, ValueEnum};
-use duckdb_cli_wrapper::DuckdbSessionConfig;
+use duckdb_cli_wrapper::{DuckdbSessionArgs, DuckdbSessionConfig};
 use duckdb_util::{
     install_and_load_sql, CachePolicy, ExtensionInstallMode, ExtensionSpec, ObjectFsBackend,
     ObjectStorageMount, ObjfsCacheConfig, QuackServeConfig, S3Credentials, S3SecretConfig,
@@ -43,29 +43,8 @@ pub struct CliArgs {
 #[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "DuckDB")]
 pub struct DuckdbArgs {
-    /// Path to the installed `duckdb` CLI binary.
-    #[arg(long, default_value = "duckdb")]
-    pub duckdb_bin: PathBuf,
-
-    /// Optional DuckDB `extension_directory`.
-    #[arg(long)]
-    pub extension_dir: Option<PathBuf>,
-
-    /// Optional DuckDB `temp_directory` for spilling.
-    #[arg(long)]
-    pub temp_dir: Option<PathBuf>,
-
-    /// Optional DuckDB `memory_limit` (e.g. "2GB").
-    #[arg(long)]
-    pub memory_limit: Option<String>,
-
-    /// Optional DuckDB worker thread count.
-    #[arg(long)]
-    pub threads: Option<usize>,
-
-    /// Run `FORCE INSTALL` before `LOAD` for extensions (default is `LOAD` only for pre-baked images).
-    #[arg(long, default_value_t = false)]
-    pub install_extensions: bool,
+    #[command(flatten)]
+    pub session: DuckdbSessionArgs,
 
     /// Extra DuckDB extensions to install/load on startup (repeatable).
     ///
@@ -88,20 +67,7 @@ pub struct DuckdbArgs {
 impl DuckdbArgs {
     /// Convert into [`DuckdbSessionConfig`].
     pub fn into_session_config(self) -> DuckdbSessionConfig {
-        let mut session = DuckdbSessionConfig::default().duckdb_bin(self.duckdb_bin);
-        if let Some(dir) = self.extension_dir {
-            session = session.extension_directory(dir);
-        }
-        if let Some(dir) = self.temp_dir {
-            session = session.temp_directory(dir);
-        }
-        if let Some(limit) = self.memory_limit {
-            session = session.memory_limit(limit);
-        }
-        if let Some(threads) = self.threads {
-            session = session.threads(threads);
-        }
-        session
+        self.session.into_session_config()
     }
 }
 
@@ -465,7 +431,7 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// Resolve and validate [`ServerConfig`] from CLI arguments.
     pub fn from_cli(cli: CliArgs) -> Result<Self> {
-        let install_extensions = cli.duckdb.install_extensions;
+        let install_extensions = cli.duckdb.session.install_extensions;
         let extra_extensions = cli
             .duckdb
             .extra_extensions
